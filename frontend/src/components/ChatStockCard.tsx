@@ -1,14 +1,15 @@
-﻿import { useState } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { Card, Tag, Typography, Row, Col, Statistic } from "antd";
 import { ArrowUpOutlined, ArrowDownOutlined } from "@ant-design/icons";
 import KlineChart from "./KlineChart";
 import { useTheme } from "../api/ThemeContext";
-import { getKlineData, getIndicators } from "../api/client";
+import { getKlineData, getIndicators, getStockQuote } from "../api/client";
 import type { StockQuote, KlineItem, IndicatorsData } from "../types";
 
 const { Text } = Typography;
 
 interface Props {
+  compact?: boolean;
   stockCode: string;
   stockName: string;
   market: string;
@@ -17,36 +18,54 @@ interface Props {
   initialIndicators?: IndicatorsData | null;
 }
 
+/** A-share trading sessions in local time: 09:30-11:30 and 13:00-15:00, Mon-Fri. */
+function isTradingHours(now = new Date()) {
+  const day = now.getDay();
+  if (day === 0 || day === 6) return false;
+  const minutes = now.getHours() * 60 + now.getMinutes();
+  return (minutes >= 570 && minutes <= 690) || (minutes >= 780 && minutes <= 900);
+}
+
 export default function ChatStockCard({
-  stockCode, stockName, market,
-  quote, initialKline, initialIndicators,
+  stockCode, stockName, market, compact,
+  quote: initialQuote, initialKline, initialIndicators,
 }: Props) {
   const [kline, setKline] = useState<KlineItem[]>(initialKline);
   const [indicators, setIndicators] = useState<IndicatorsData | null>(initialIndicators || null);
+  const [quote, setQuote] = useState<StockQuote>(initialQuote);
   const [klt, setKlt] = useState("101");
-  const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const { isDark } = useTheme();
   const isUp = quote.change_pct >= 0;
 
-  const handlePeriodChange = async (newKlt: string) => {
-    setKlt(newKlt);
-    setLoading(true);
+  // The K-line carried by a chat message is a snapshot taken when that answer was
+  // generated, so its newest bar can lag the live quote. Re-fetch bars + quote together
+  // so the right-most candle always matches today's move and the header stays in step.
+  const refresh = useCallback(async (period: string) => {
     setError(null);
     try {
-      const [klineRes, indRes] = await Promise.all([
-        getKlineData(stockCode, market, 300, newKlt),
-        getIndicators(stockCode, market, 300, newKlt),
+      const [klineRes, indRes, quoteRes] = await Promise.all([
+        getKlineData(stockCode, market, 300, period),
+        getIndicators(stockCode, market, 300, period),
+        getStockQuote(stockCode, market).catch(() => null),
       ]);
-      setKline(klineRes.kline || []);
-      setIndicators(indRes.indicators || null);
+      if (klineRes?.kline?.length) setKline(klineRes.kline);
+      setIndicators(indRes?.indicators || null);
+      if (quoteRes) setQuote(quoteRes);
     } catch (e: any) {
       setError(e.message || "加载失败");
-    } finally {
-      setLoading(false);
     }
-  };
+  }, [stockCode, market]);
+
+  // Pull a fresh snapshot on mount and whenever the period changes.
+  useEffect(() => { refresh(klt); }, [klt, refresh]);
+
+  // Keep the newest candle live while the market is open.
+  useEffect(() => {
+    const timer = setInterval(() => { if (isTradingHours()) refresh(klt); }, 60000);
+    return () => clearInterval(timer);
+  }, [klt, refresh]);
 
   return (
     <div className="stock-card-enter card-hover" style={{ animationDelay: "0.2s", marginTop: 8 }}>
@@ -65,28 +84,28 @@ export default function ChatStockCard({
         </div>
         <Row gutter={8}>
           <Col span={4}>
-            <Statistic title="开盘" value={quote.open} precision={2} valueStyle={{ fontSize: 12 }} />
+            <Statistic title="开盘" value={quote.open ?? "—"} precision={2} valueStyle={{ fontSize: 12 }} />
           </Col>
           <Col span={4}>
-            <Statistic title="最高" value={quote.high} precision={2} valueStyle={{ fontSize: 12 }} />
+            <Statistic title="最高" value={quote.high ?? "—"} precision={2} valueStyle={{ fontSize: 12 }} />
           </Col>
           <Col span={4}>
-            <Statistic title="最低" value={quote.low} precision={2} valueStyle={{ fontSize: 12 }} />
+            <Statistic title="最低" value={quote.low ?? "—"} precision={2} valueStyle={{ fontSize: 12 }} />
           </Col>
           <Col span={4}>
-            <Statistic title="昨收" value={quote.pre_close} precision={2} valueStyle={{ fontSize: 12 }} />
+            <Statistic title="昨收" value={quote.pre_close ?? "—"} precision={2} valueStyle={{ fontSize: 12 }} />
           </Col>
           <Col span={4}>
             <Statistic
               title="成交额"
-              value={quote.amount > 1e8 ? quote.amount / 1e8 : quote.amount}
+              value={quote.amount == null ? "—" : quote.amount > 1e8 ? quote.amount / 1e8 : quote.amount}
               precision={2}
-              suffix={quote.amount > 1e8 ? "亿" : "元"}
+              suffix={quote.amount == null ? "" : quote.amount > 1e8 ? "亿" : "元"}
               valueStyle={{ fontSize: 12 }}
             />
           </Col>
           <Col span={4}>
-            <Statistic title="换手率" value={quote.turnover} precision={2} suffix="%" valueStyle={{ fontSize: 12 }} />
+            <Statistic title="换手率" value={quote.turnover ?? "—"} precision={2} suffix={quote.turnover == null ? "" : "%"} valueStyle={{ fontSize: 12 }} />
           </Col>
         </Row>
       </Card>
@@ -96,13 +115,16 @@ export default function ChatStockCard({
         <div style={{ padding: 8, color: "#cf1322", fontSize: 12, marginBottom: 8 }}>{error}</div>
       )}
       <KlineChart
+        compact={compact}
         isDark={isDark}
         data={kline}
         stockName={stockName}
         stockCode={stockCode}
+        market={market}
         indicators={indicators}
         klt={klt}
-        onPeriodChange={handlePeriodChange}
+        onPeriodChange={setKlt}
+        prevClose={quote.pre_close}
       />
     </div>
   );

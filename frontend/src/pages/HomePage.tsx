@@ -1,30 +1,39 @@
-﻿import { Typography, Spin, Input } from "antd";
+import { Typography, Spin, Input } from "antd";
 import { SendOutlined, RobotOutlined, UserOutlined } from "@ant-design/icons";
 import { Button, Tag } from "antd";
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import ThreadSidebar from "../components/ThreadSidebar";
 import ChatStockCard from "../components/ChatStockCard";
 import LiveMarketPanel from "../components/LiveMarketPanel";
 import MarkdownView from "../components/MarkdownView";
 import { useChat } from "../api/ChatContext";
 import { useIsMobile } from "../hooks/useIsMobile";
+import ResearchEntry, { type SelectStock } from "../components/ResearchEntry";
 
 const { Text } = Typography;
 
-export default function HomePage() {
+export default function HomePage({ onSelect }: { onSelect: SelectStock }) {
   const {
-    messages, input, setInput, loading, streaming, handleSend, stopGeneration, bottomRef,
+    messages, input, setInput, loading, streamStatus, handleSend, stopGeneration,
   } = useChat();
+  const listRef = useRef<HTMLDivElement>(null);
+  const followReply = useRef(true);
+  useLayoutEffect(() => { followReply.current = true; }, [messages.length]);
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (list && followReply.current) list.scrollTop = list.scrollHeight;
+  }, [messages, streamStatus]);
   const isMobile = useIsMobile();
-  // Desktop: both panels are inline columns, open by default.
-  // Phone: both are overlay drawers, closed by default (only one may be open).
-  const [threadsOpen, setThreadsOpen] = useState(!isMobile);
-  const [liveOpen, setLiveOpen] = useState(!isMobile);
+  // Desktop panels live in AppLayout so they remain accessible across modules.
+  const [threadsOpen, setThreadsOpen] = useState(false);
+  const [liveOpen, setLiveOpen] = useState(false);
 
   useEffect(() => {
-    setThreadsOpen(!isMobile);
-    setLiveOpen(!isMobile);
+    setThreadsOpen(false);
+    setLiveOpen(false);
   }, [isMobile]);
+
+  if (!isMobile && !messages.length && !loading) return <ResearchEntry onSelect={onSelect} />;
 
   const toggleThreads = () => {
     const next = !threadsOpen;
@@ -55,12 +64,14 @@ export default function HomePage() {
   return (
     <div style={{ flex: 1, display: "flex", overflow: "hidden", position: "relative" }}>
       {/* Left: Thread sidebar */}
-      <ThreadSidebar collapsed={!threadsOpen} onToggle={toggleThreads} />
+      {isMobile && <ThreadSidebar collapsed={!threadsOpen} onToggle={toggleThreads} />}
 
       {/* Center: Chat conversation */}
       <div style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0, overflow: "hidden" }}>
         {/* Chat messages — scrollable */}
-        <div style={{
+        <div className="desk-messages" ref={listRef} onScroll={({ currentTarget: list }) => {
+          followReply.current = list.scrollHeight - list.scrollTop - list.clientHeight < 48;
+        }} style={{
           flex: 1, overflow: "auto", padding: "12px 24px",
           display: "flex", flexDirection: "column", gap: 12,
         }}>
@@ -80,9 +91,9 @@ export default function HomePage() {
             </div>
           </div>
           )}
-          {messages.map((msg) => (
+          {messages.map((msg) => !msg.content && msg.role === "assistant" ? null : (
             <div
-              key={msg.id}
+              key={msg.clientId ?? msg.id}
               className={msg.role === "user" ? "chat-bubble-user" : "chat-bubble-assistant"}
               style={{
                 display: "flex", gap: 10,
@@ -113,8 +124,8 @@ export default function HomePage() {
                   padding: "10px 16px", borderRadius: 12,
                   background: msg.role === "user" ? "var(--bubble-user-bg)" : "var(--bubble-ai-bg)",
                   border: msg.role === "user" ? "1px solid var(--bubble-user-border)" : "1px solid var(--bubble-ai-border)",
-                  fontSize: 13, lineHeight: "20px", color: "var(--bubble-ai-text)",
-                  display: "inline-block", maxWidth: "100%",
+                  fontSize: 15, lineHeight: 1.65, color: "var(--bubble-ai-text)",
+                  display: msg.role === "assistant" ? "block" : "inline-block", maxWidth: "100%",
                 }}>
                   {msg.role === "assistant"
                     ? <MarkdownView content={msg.content} variant="chat" />
@@ -125,9 +136,20 @@ export default function HomePage() {
                   textAlign: msg.role === "user" ? "right" : "left",
                 }}>
                   {fmtTime(msg.created_at)}
+                  {msg.role === "assistant" && msg.verification?.checked && (
+                    <Tag
+                      color={msg.verification.revised ? "gold" : "green"}
+                      style={{ margin: "0 0 0 6px", fontSize: 10, lineHeight: "15px", padding: "0 4px" }}
+                    >
+                      {msg.verification.revised
+                        ? `已修正 ${(msg.verification.issues || []).length} 处`
+                        : "已通过反方验证"}
+                    </Tag>
+                  )}
                 </div>
                 {msg.role === "assistant" && msg.stock_data?.kline && msg.stock_data?.quote && (
                   <ChatStockCard
+                    compact={!isMobile}
                     stockCode={msg.stock_data.stock_code || msg.stock_code}
                     stockName={msg.stock_data.stock_name || msg.stock_name}
                     market={msg.stock_data.market || "sz"}
@@ -139,34 +161,15 @@ export default function HomePage() {
               </div>
             </div>
           ))}
-          {loading && !streaming && (
-            <div style={{ display: "flex", gap: 10 }}>
-              <div style={{
-                width: 30, height: 30, borderRadius: "50%", background: "#52c41a",
-                display: "flex", alignItems: "center", justifyContent: "center",
-              }}>
-                <RobotOutlined style={{ color: "#fff", fontSize: 14 }} />
-              </div>
-              <div style={{
-                padding: "10px 20px", borderRadius: 12,
-                background: "var(--bubble-ai-bg)", border: "1px solid var(--bubble-ai-border)",
-                fontSize: 13,
-              }}>
-                <Spin size="small" /> 思考中...
-              </div>
+          {streamStatus && (
+            <div role="status" style={{ display: "flex", gap: 10, alignItems: "center", color: "var(--text-muted)" }}>
+              <Spin size="small" /> {streamStatus}
             </div>
           )}
-          {streaming && (
-            <div style={{ display: "flex", gap: 10, alignItems: "center", paddingLeft: 40 }}>
-              <div style={{ width: 8, height: 16, background: "#1677ff", animation: "caretBlink 1s step-end infinite" }} />
-              <Text style={{ fontSize: 12, color: "var(--text-muted)" }}>正在生成…</Text>
-            </div>
-          )}
-          <div ref={bottomRef} />
         </div>
 
         {/* Input bar */}
-        <div style={{
+        <div className="desk-composer" style={{
           padding: "10px 24px", borderTop: "1px solid var(--border-color)",
           background: "var(--bg-secondary)", flexShrink: 0,
           display: "flex", gap: 8, alignItems: "center",
@@ -180,14 +183,14 @@ export default function HomePage() {
             loading={loading}
             size="large"
           />
-          {streaming && (
+          {streamStatus && (
             <Button danger size="large" onClick={stopGeneration}>停止</Button>
           )}
         </div>
       </div>
 
       {/* Right: live quotes + signals */}
-      <LiveMarketPanel expanded={liveOpen} onToggle={toggleLive} />
+      {isMobile && <LiveMarketPanel expanded={liveOpen} onToggle={toggleLive} />}
 
       {/* Phone: tap the dimmed area to dismiss whichever drawer is open */}
       {isMobile && (threadsOpen || liveOpen) && (

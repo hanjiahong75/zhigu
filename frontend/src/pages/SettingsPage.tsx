@@ -46,7 +46,7 @@ export default function SettingsPage() {
         animation: "fadeIn 0.5s ease",
       }}>
         <div style={{ maxWidth: 600, margin: "0 auto", padding: "40px 24px" }}>
-          <Button icon={<ArrowLeftOutlined />} type="text" onClick={() => navigate("/market")}
+          <Button icon={<ArrowLeftOutlined />} type="text" onClick={() => navigate("/home")}
             style={{ marginBottom: 24 }}>
             返回聊天
           </Button>
@@ -56,13 +56,13 @@ export default function SettingsPage() {
             <Radio.Group value={mode} onChange={(e) => setMode(e.target.value)}
               optionType="button" buttonStyle="solid" size="large" style={{ width: "100%" }}>
               <Radio.Button value="light" style={{ width: "33.3%", textAlign: "center" }}>
-                ☀️ 浅色
+                浅色
               </Radio.Button>
               <Radio.Button value="dark" style={{ width: "33.3%", textAlign: "center" }}>
-                🌙 深色
+                深色
               </Radio.Button>
               <Radio.Button value="system" style={{ width: "33.3%", textAlign: "center" }}>
-                💻 跟随系统
+                跟随系统
               </Radio.Button>
             </Radio.Group>
             <Text type="secondary" style={{ display: "block", marginTop: 12, fontSize: 12 }}>

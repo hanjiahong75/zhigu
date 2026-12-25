@@ -1,21 +1,31 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Request
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from datetime import date, datetime, timezone
+from typing import Literal
+from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 from ..models.database import get_db, SessionLocal
-from ..models.stock import WatchlistItem, AnalysisCache, ChatThread, ChatMessage, PortfolioItem, User
-from ..services.stock_data import search_stocks, get_realtime_quote, get_kline_data, get_market_indices, get_intraday, get_news, search_funds, get_fund_nav, get_fund_recommendations, get_fund_holdings, get_global_indices
+from ..models.stock import WatchlistItem, AnalysisCache, ChatThread, ChatMessage, ChatThreadWatch, PortfolioItem, User, RecentResearch
+from ..services.stock_data import (
+    search_stocks, get_realtime_quote, get_batch_quotes, get_kline_data, get_market_indices, get_intraday,
+    get_news, get_stock_news, search_funds, get_fund_nav, get_fund_recommendations, get_fund_holdings,
+    get_global_indices, verify_kline_consistency,
+)
+from ..services.stock_financials import get_stock_financials, is_a_share
 from ..services.ai_analysis import get_analysis, summarize_kline
 from ..services.technical import calc_all_indicators
 from ..services.signal_service import compute_signal
 from ..services.watch_service import (
-    register_watch, list_watches, delete_watch, get_watch_monitor, get_thread_broker,
+    register_watch, list_watches, delete_watch,
+    list_conclusions, diff_conclusions,
 )
+from ..services.signal_monitor import get_signal_hub, get_signal_monitor
 from ..services.retrieval import build_context_prompt
 from ..services.memory import store_memory
 from ..services.summarizer import should_summarize, generate_summary
-from ..services.chat_service import chat_full, generate_title, chat_full_stream, chat_agent, chat_agent_stream
+from ..services.chat_service import generate_title, chat_agent, chat_agent_stream
 from ..services.auth_service import create_user, authenticate_user, update_profile as update_user_profile, change_password, get_user_by_id, create_access_token, decode_access_token
 from ..services.user_profile_service import get_or_create_profile, update_profile, build_profile_context
 from ..services.global_data import (
@@ -24,20 +34,41 @@ from ..services.global_data import (
 )
 from ..services.global_symbols import search_popular
 from ..services.portfolio_service import (
-    recognize_portfolio, update_current_prices, get_portfolio_with_prices, calc_portfolio_risk,
+    recognize_portfolio, remove_portfolio_item, get_portfolio_with_prices, calc_portfolio_risk,
     build_portfolio_context, save_portfolio_items, delete_portfolio, calc_portfolio_diagnosis
 )
-from ..config import DEEPSEEK_API_KEY, WECHAT_WEBHOOK_API_KEY, CHAT_TIMEOUT_SECONDS, setup_wechat_logging
+from ..config import DEEPSEEK_API_KEY
+from ..utils.time import iso_utc
 import json
 import uuid
-import re
-import base64
-import os
 import asyncio
-import hashlib
 import time
 
 router = APIRouter(prefix='/api')
+_security = HTTPBearer(auto_error=False)
+
+
+def get_current_user(creds: HTTPAuthorizationCredentials = Depends(_security),
+                     db: Session = Depends(get_db)) -> User:
+    """从 Authorization: Bearer 解析 JWT 并返回当前用户，失败一律 401。"""
+    if not creds or creds.scheme.lower() != "bearer":
+        raise HTTPException(status_code=401, detail="未提供登录凭证，请先登录")
+    payload = decode_access_token(creds.credentials)
+    if not payload or "sub" not in payload:
+        raise HTTPException(status_code=401, detail="登录凭证无效或已过期，请重新登录")
+    user = db.query(User).filter(User.id == int(payload["sub"])).first()
+    if not user:
+        raise HTTPException(status_code=401, detail="用户不存在")
+    return user
+
+
+def _owned_thread(db: Session, thread_id: str, user_id: int) -> ChatThread:
+    thread = db.query(ChatThread).filter_by(id=thread_id, user_id=user_id).first()
+    if not thread:
+        raise HTTPException(status_code=404, detail="对话不存在")
+    return thread
+
+
 # Simple in-memory cache for quotes (5s TTL)
 _quote_simple_cache: dict = {}
 _quote_simple_cache_ts: dict = {}
@@ -55,24 +86,28 @@ def _set_cached_quote(code: str, market: str, data):
     _quote_simple_cache_ts[key] = __import__("time").time()
 
 
-# --- Phase 5: WeChat webhook router (no /api prefix) ---
-wechat_router = APIRouter()
-
-UPLOAD_DIR = "data/uploads"
-
-_wlogger = None
-
-def _get_wechat_logger():
-    global _wlogger
-    if _wlogger is None:
-        _wlogger = setup_wechat_logging()
-    return _wlogger
 
 
 # --- Pydantic models ---
+class ReportStock(BaseModel):
+    code: str = Field(pattern=r"^[0-9]{6}$")
+    market: Literal["sh", "sz"]
+
+
+class RecentStock(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    code: str = Field(min_length=1, max_length=20)
+    market: str = Field(min_length=1, max_length=10)
+    name: str = Field(min_length=1, max_length=100)
+
+
 class ChatRequest(BaseModel):
     message: str
     thread_id: str = ""
+
+
+class StreamRequest(ChatRequest):
+    report: ReportStock | None = None
 
 
 class WatchRequest(BaseModel):
@@ -83,23 +118,47 @@ class WatchRequest(BaseModel):
 
 class RefreshRequest(BaseModel):
     code: str
+    market: str
 
 class PortfolioItemUpdate(BaseModel):
-    stock_code: str
-    stock_name: str
-    asset_type: str = "fund"
-    quantity: float = 0
-    cost_price: float = 0
-    current_price: float = 0
-    holding_amount: float = 0
-    cost_amount: float = 0
-    holding_return: float = 0
-    daily_return: float = 0
-    daily_return_pct: float = 0
-    sector: str = ""
+    model_config = ConfigDict(str_strip_whitespace=True, allow_inf_nan=False)
+
+    id: int | None = Field(default=None, gt=0)
+    stock_code: str = Field(default="", pattern=r"^([0-9]{6})?$")
+    stock_name: str = Field(min_length=1, max_length=50)
+    asset_type: Literal["stock", "etf", "fund"] = "fund"
+    quantity: int = Field(default=0, ge=0, le=1_000_000_000)
+    cost_price: float = Field(default=0, ge=0, lt=10_000_000)
+    current_price: float = Field(default=0, ge=0, lt=10_000_000)
+    holding_amount: float = Field(default=0, ge=0, lt=1e15)
+    cost_amount: float = Field(default=0, ge=0, lt=1e15)
+    daily_return: float | None = Field(default=None, gt=-1e15, lt=1e15)
+    daily_date: date | None = None
+    sector: str = Field(default="", max_length=50)
+
+    @model_validator(mode="after")
+    def check_holding(self):
+        if self.asset_type == "fund":
+            if self.holding_amount < 0.01 or self.cost_amount < 0.01:
+                raise ValueError("请填写持有金额与持仓成本")
+            if self.daily_return is not None and self.daily_date is None:
+                raise ValueError("请核对基金收益对应日期")
+            if self.daily_return is None:
+                self.daily_date = None
+            self.quantity = self.cost_price = self.current_price = 0
+        else:
+            prefixes = ("00", "30", "60", "68") if self.asset_type == "stock" else ("5", "15", "16")
+            if not self.stock_code.startswith(prefixes):
+                raise ValueError("请核对沪深股票或 ETF 代码")
+            if not self.quantity or self.cost_price < 0.001 or self.current_price < 0.001:
+                raise ValueError("请填写持有数量、单位成本和参考现价")
+            self.daily_return = self.daily_date = None
+            self.holding_amount = self.cost_amount = 0
+        return self
+
 
 class PortfolioUpdateRequest(BaseModel):
-    items: list[PortfolioItemUpdate]
+    items: list[PortfolioItemUpdate] = Field(min_length=1)
 
 
 class UserProfileUpdate(BaseModel):
@@ -108,21 +167,13 @@ class UserProfileUpdate(BaseModel):
     focus_industries: str | None = None
     focus_stocks: str | None = None
 
-# --- Phase 5: OpenAI-compatible Pydantic models ---
-class ChatCompletionMessage(BaseModel):
-    role: str
-    content: str
-
-class ChatCompletionRequest(BaseModel):
-    model: str = "zhigu-chat"
-    messages: list[ChatCompletionMessage]
-    stream: bool = False
-    user: str = ""
-
 
 # --- Stock endpoints ---
 @router.get('/search')
 def api_search(keyword: str = Query(..., min_length=1)):
+    keyword = keyword.strip()
+    if not keyword:
+        return {'results': []}
     results = search_stocks(keyword)  # A-shares
     # Also search global popular stocks (static list, instant)
     for mkt in ['kr', 'jp', 'us', 'hk']:
@@ -134,14 +185,16 @@ def api_search(keyword: str = Query(..., min_length=1)):
                 })
         except Exception:
             pass
-    # Deduplicate by code+name
+    # 同一代码可能同时属于上交所指数和深交所股票。
     seen = set()
     deduped = []
     for r in results:
-        key = (r['code'], r.get('name', ''))
+        key = (r['code'], r.get('market'))
         if key not in seen:
             seen.add(key)
             deduped.append(r)
+    term = keyword.casefold()
+    deduped.sort(key=lambda r: term not in (r["code"].casefold(), r["name"].casefold()))
     return {'results': deduped[:20]}
 
 
@@ -155,6 +208,21 @@ def api_indices():
 async def api_global_indices():
     """Get global market indices grouped by country."""
     return get_global_indices()
+
+@router.get('/financials')
+def api_financials(code: str, market: str):
+    return get_stock_financials(code, market)
+
+
+@router.get('/stock-news')
+def api_stock_news(code: str, market: str):
+    if not is_a_share(code, market):
+        return {"supported": False, "news": []}
+    try:
+        return {"supported": True, "news": get_stock_news(code, market.lower())}
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="个股新闻源暂时不可用") from exc
+
 
 @router.get('/news')
 async def api_news(page: int = Query(1, ge=1), limit: int = Query(20, ge=1, le=50)):
@@ -185,11 +253,18 @@ async def api_fund_holdings(code: str = Query(..., min_length=6)):
     return get_fund_holdings(code)
 
 @router.get('/quote')
-def api_quote(code: str = Query(...), market: str = Query('sz')):
+def api_quote(code: str = Query(...), market: str = Query('sz'), allow_pre_close: bool = False):
     # Check cache first
     cached = _get_cached_quote(code, market)
     if cached is not None:
         return cached
+
+    if allow_pre_close and market in ("sh", "sz"):
+        key = f"{market}:{code}"
+        price = get_batch_quotes([key], allow_pre_close=True).get(key)
+        if not price:
+            raise HTTPException(status_code=404, detail="暂未取得参考价格")
+        return price
 
     quote = get_realtime_quote(code, market)
     if quote is None and "." in code:
@@ -202,10 +277,10 @@ def api_quote(code: str = Query(...), market: str = Query('sz')):
                         p = idx["price"]
                         quote = {
                             "code": code, "name": idx["name"],
-                            "price": p, "change_pct": idx["change_pct"], "change_amount": 0,
-                            "volume": 0, "amount": 0,
-                            "high": p, "low": p, "open": p, "pre_close": p,
-                            "turnover": 0,
+                            "price": p, "change_pct": idx["change_pct"], "change_amount": None,
+                            "volume": None, "amount": None, "market": idx["market"],
+                            "high": None, "low": None, "open": None, "pre_close": None,
+                            "turnover": None, "source": "指数概览缓存", "as_of": idx.get("as_of"),
                         }
                         break
         except Exception:
@@ -223,14 +298,20 @@ def api_kline(code: str = Query(...), market: str = Query('sz'), days: int = Que
     return {'kline': data}
 
 
+@router.get('/kline/verify')
+def api_kline_verify(code: str = Query(...), market: str = Query('sz'), klt: str = Query('101')):
+    """Cross-source consistency verdict for the newest bar (L3: multi-source check)."""
+    return verify_kline_consistency(code, market, klt)
+
+
 @router.get("/intraday")
-def api_intraday(code: str = Query(...), date: str = Query(""), klt: str = Query("5")):
-    data = get_intraday(code, date, klt)
+def api_intraday(code: str = Query(...), date: str = Query(""), klt: str = Query("5"), market: str = Query("sz")):
+    data = get_intraday(code, date, klt, market)
     if not data:
         return {"bars": [], "date": date, "synthetic": False, "empty": True}
     fallback = data[0].get("fallback_date", "")
     return {"bars": data, "date": fallback or data[0]["time"][:10],
-            "synthetic": bool(fallback),
+            "synthetic": False,
             "fallback_date": fallback}
 
 @router.get('/indicators')
@@ -254,7 +335,8 @@ async def api_analyze(
     market: str = Query('sz'),
     klt: str = Query('101'),
     user_message: str = Query(''),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     if not DEEPSEEK_API_KEY:
         raise HTTPException(status_code=400, detail='DeepSeek API key not configured')
@@ -267,13 +349,14 @@ async def api_analyze(
     summary = summarize_kline(kline)
     indicators = calc_all_indicators(kline) if klt == '101' else {}
 
-    memory_context = build_context_prompt(code, user_message, max_items=5)
+    memory_context = build_context_prompt(code, user_message, max_items=5, user_id=current_user.id)
 
     analysis = await get_analysis(
         quote['name'], code, summary, quote, indicators, memory_context
     )
 
     cache = AnalysisCache(
+        user_id=current_user.id,
         stock_code=code,
         stock_name=quote['name'],
         user_message=user_message,
@@ -284,13 +367,13 @@ async def api_analyze(
 
     try:
         store_memory(stock_code=code, stock_name=quote['name'],
-                     user_message=user_message, analysis_content=analysis)
+                     user_message=user_message, analysis_content=analysis, user_id=current_user.id)
     except Exception:
         pass
 
     summary_text = ""
-    if should_summarize(code):
-        summary_text = generate_summary(code, quote['name'])
+    if should_summarize(code, user_id=current_user.id):
+        summary_text = generate_summary(code, quote['name'], user_id=current_user.id)
 
     return {
         'quote': quote, 'kline': kline, 'analysis': analysis,
@@ -300,26 +383,28 @@ async def api_analyze(
 
 # --- Chat endpoints ---
 @router.post('/chat')
-async def api_chat(req: ChatRequest, db: Session = Depends(get_db)):
+async def api_chat(req: ChatRequest, db: Session = Depends(get_db),
+                   current_user: User = Depends(get_current_user)):
     """Unified chat: natural language -> stock detection -> full analysis."""
     if not req.message.strip():
         raise HTTPException(status_code=400, detail='Message cannot be empty')
 
+    user_id = current_user.id
     thread_id = req.thread_id
     if not thread_id:
         thread_id = str(uuid.uuid4())
-        thread = ChatThread(id=thread_id, title=req.message[:50])
+        thread = ChatThread(id=thread_id, user_id=user_id, title=req.message[:50])
         db.add(thread)
         db.commit()
     else:
-        thread = db.query(ChatThread).filter(ChatThread.id == thread_id).first()
+        thread = _owned_thread(db, thread_id, user_id)
 
     # Load conversation history
     history = []
     if thread_id:
         past = db.query(ChatMessage).filter(
             ChatMessage.thread_id == thread_id
-        ).order_by(ChatMessage.created_at.asc()).all()
+        ).order_by(ChatMessage.created_at.asc(), ChatMessage.id.asc()).all()
         for m in past:
             history.append({"role": m.role, "content": m.content})
 
@@ -332,7 +417,7 @@ async def api_chat(req: ChatRequest, db: Session = Depends(get_db)):
         user_message=req.message,
         conversation_history=history,
         thread_id=thread_id,
-        db=db,
+        db=db, user_id=user_id,
     )
 
     reply = result.get("reply", "")
@@ -379,30 +464,28 @@ async def api_chat(req: ChatRequest, db: Session = Depends(get_db)):
 
 
 @router.post('/chat/stream')
-async def api_chat_stream(req: ChatRequest, db: Session = Depends(get_db)):
-    """Streaming unified chat (M4): meta -> delta* -> stock_data -> done.
-
-    Reuses chat_agent_stream (tool rounds non-streaming, final answer streamed)
-    and translates its OpenAI-style frames into the web event protocol.
-    """
+async def api_chat_stream(req: StreamRequest, db: Session = Depends(get_db),
+                          creds: HTTPAuthorizationCredentials = Depends(_security)):
+    """Translate agent status and text deltas, then persist the verified answer."""
     if not req.message.strip():
         raise HTTPException(status_code=400, detail='Message cannot be empty')
 
+    user_id = get_current_user(creds, db).id
     thread_id = req.thread_id
     if not thread_id:
         thread_id = str(uuid.uuid4())
-        thread = ChatThread(id=thread_id, title=req.message[:50])
+        thread = ChatThread(id=thread_id, user_id=user_id, title=req.message[:50])
         db.add(thread)
         db.commit()
     else:
-        thread = db.query(ChatThread).filter(ChatThread.id == thread_id).first()
+        thread = _owned_thread(db, thread_id, user_id)
 
     # Load conversation history
     history = []
     if thread_id:
         past = db.query(ChatMessage).filter(
             ChatMessage.thread_id == thread_id
-        ).order_by(ChatMessage.created_at.asc()).all()
+        ).order_by(ChatMessage.created_at.asc(), ChatMessage.id.asc()).all()
         for m in past:
             history.append({"role": m.role, "content": m.content})
 
@@ -419,7 +502,8 @@ async def api_chat_stream(req: ChatRequest, db: Session = Depends(get_db)):
                 user_message=req.message,
                 conversation_history=history,
                 thread_id=thread_id,
-                db=db,
+                db=db, user_id=user_id,
+                report=req.report.model_dump() if req.report else None,
             ):
                 if frame.startswith(":__meta__"):
                     try:
@@ -433,6 +517,13 @@ async def api_chat_stream(req: ChatRequest, db: Session = Depends(get_db)):
                     continue
                 try:
                     chunk = json.loads(frame[len("data: "):].strip())
+                    if chunk.get("error"):
+                        yield _sse({"type": "error", "message": chunk["error"]})
+                        yield "data: [DONE]\n\n"
+                        return
+                    if chunk.get("status"):
+                        yield _sse({"type": "status", "message": chunk["status"]})
+                        continue
                     choices = chunk.get("choices") or []
                     if choices:
                         delta = choices[0].get("delta", {}) or {}
@@ -455,6 +546,13 @@ async def api_chat_stream(req: ChatRequest, db: Session = Depends(get_db)):
                         "kline": meta.get("kline"),
                         "indicators": meta.get("indicators"),
                     }
+                    if meta.get("evidence"):
+                        stock_payload["evidence"] = meta["evidence"]
+                    if req.report and meta.get("verification"):
+                        stock_payload["verification"] = {
+                            k: v for k, v in meta["verification"].items()
+                            if k in ("checked", "verdict", "revised", "reason")
+                        }
                     stock_data_json = json.dumps(stock_payload, ensure_ascii=False)
                     yield _sse({"type": "stock_data", "stock_data": stock_payload})
                     try:
@@ -471,8 +569,12 @@ async def api_chat_stream(req: ChatRequest, db: Session = Depends(get_db)):
                     stock_data=stock_data_json,
                 )
                 db.add(assistant_msg)
+                if req.report and msg_type == "stock":
+                    db.flush()
+                    _record_research(db, user_id, req.report.market, req.report.code,
+                                     assistant_msg.stock_name or req.report.code, assistant_msg.id)
                 db.commit()
-                if thread and (not thread.title or thread.title == req.message[:50]):
+                if not req.report and thread and (not thread.title or thread.title == req.message[:50]):
                     try:
                         title = await generate_title(req.message, reply)
                         thread.title = title
@@ -480,7 +582,8 @@ async def api_chat_stream(req: ChatRequest, db: Session = Depends(get_db)):
                     except Exception:
                         db.rollback()
                 yield _sse({"type": "done", "message_id": assistant_msg.id,
-                            "thread_id": thread_id, "content": reply})
+                            "thread_id": thread_id, "content": reply,
+                            "verification": meta.get("verification")})
             else:
                 yield _sse({"type": "done", "thread_id": thread_id})
             yield "data: [DONE]\n\n"
@@ -493,7 +596,7 @@ async def api_chat_stream(req: ChatRequest, db: Session = Depends(get_db)):
         gen(),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
+            "Cache-Control": "no-cache, no-transform",
             "X-Accel-Buffering": "no",
             "Connection": "keep-alive",
         },
@@ -501,9 +604,10 @@ async def api_chat_stream(req: ChatRequest, db: Session = Depends(get_db)):
 
 
 @router.get('/chat/threads')
-def api_chat_threads(db: Session = Depends(get_db)):
+def api_chat_threads(db: Session = Depends(get_db),
+                     current_user: User = Depends(get_current_user)):
     """List all chat threads."""
-    threads = db.query(ChatThread).order_by(
+    threads = db.query(ChatThread).filter_by(user_id=current_user.id).order_by(
         ChatThread.pinned.desc(),
         ChatThread.updated_at.desc()
     ).all()
@@ -516,18 +620,20 @@ def api_chat_threads(db: Session = Depends(get_db)):
             "id": t.id,
             "title": t.title,
             "pinned": t.pinned,
-            "updated_at": t.updated_at.isoformat() if t.updated_at else "",
+            "updated_at": iso_utc(t.updated_at),
             "last_message": last_msg.content[:60] if last_msg else "",
         })
     return result
 
 
 @router.get('/chat/threads/{thread_id}')
-def api_chat_thread_messages(thread_id: str, db: Session = Depends(get_db)):
+def api_chat_thread_messages(thread_id: str, db: Session = Depends(get_db),
+                             current_user: User = Depends(get_current_user)):
     """Get messages for a thread."""
+    _owned_thread(db, thread_id, current_user.id)
     msgs = db.query(ChatMessage).filter(
         ChatMessage.thread_id == thread_id
-    ).order_by(ChatMessage.created_at.asc()).all()
+    ).order_by(ChatMessage.created_at.asc(), ChatMessage.id.asc()).all()
     return [{
         "id": m.id,
         "role": m.role,
@@ -535,17 +641,16 @@ def api_chat_thread_messages(thread_id: str, db: Session = Depends(get_db)):
         "stock_code": m.stock_code,
         "stock_name": m.stock_name,
         "stock_data": json.loads(m.stock_data) if m.stock_data else None,
-        "created_at": m.created_at.isoformat() if m.created_at else "",
+        "created_at": iso_utc(m.created_at),
     } for m in msgs]
 
 
 @router.patch('/chat/threads/{thread_id}')
 def api_chat_thread_update(thread_id: str, title: str = Query(None), pinned: bool = Query(None),
-                           db: Session = Depends(get_db)):
+                           db: Session = Depends(get_db),
+                           current_user: User = Depends(get_current_user)):
     """Update thread title or pinned status."""
-    thread = db.query(ChatThread).filter(ChatThread.id == thread_id).first()
-    if not thread:
-        raise HTTPException(status_code=404, detail='Thread not found')
+    thread = _owned_thread(db, thread_id, current_user.id)
     if title is not None:
         thread.title = title
     if pinned is not None:
@@ -555,10 +660,17 @@ def api_chat_thread_update(thread_id: str, title: str = Query(None), pinned: boo
 
 
 @router.delete('/chat/threads/{thread_id}')
-def api_chat_thread_delete(thread_id: str, db: Session = Depends(get_db)):
+def api_chat_thread_delete(thread_id: str, db: Session = Depends(get_db),
+                           current_user: User = Depends(get_current_user)):
     """Delete a thread and all its messages."""
+    _owned_thread(db, thread_id, current_user.id)
+    db.query(ChatThreadWatch).filter_by(thread_id=thread_id).delete()
+    # SQLite may reuse message IDs and does not always enforce ON DELETE SET NULL.
+    ids = db.query(ChatMessage.id).filter(ChatMessage.thread_id == thread_id)
+    db.query(RecentResearch).filter(RecentResearch.report_id.in_(ids)).update(
+        {RecentResearch.report_id: None}, synchronize_session=False)
     db.query(ChatMessage).filter(ChatMessage.thread_id == thread_id).delete()
-    db.query(ChatThread).filter(ChatThread.id == thread_id).delete()
+    db.query(ChatThread).filter_by(id=thread_id, user_id=current_user.id).delete()
     db.commit()
     return {"ok": True}
 
@@ -581,69 +693,126 @@ class ChangePasswordRequest(BaseModel):
 
 
 # --- JWT 鉴权依赖 ---
-_security = HTTPBearer(auto_error=False)
+def _record_research(db: Session, user_id: int, market: str, code: str, name: str, report_id=None):
+    now = datetime.now(timezone.utc)
+    stmt = insert(RecentResearch).values(user_id=user_id, market=market, code=code, name=name,
+                                         viewed_at=now, report_id=report_id)
+    # A report may finish after the user has already opened another stock.
+    changes = {"report_id": report_id} if report_id is not None else {"name": name, "viewed_at": now}
+    db.execute(stmt.on_conflict_do_update(index_elements=["user_id", "market", "code"], set_=changes))
 
 
-def get_current_user(creds: HTTPAuthorizationCredentials = Depends(_security),
-                     db: Session = Depends(get_db)) -> User:
-    """从 Authorization: Bearer 解析 JWT 并返回当前用户，失败一律 401。"""
-    if not creds or creds.scheme.lower() != "bearer":
-        raise HTTPException(status_code=401, detail="未提供登录凭证，请先登录")
-    payload = decode_access_token(creds.credentials)
-    if not payload or "sub" not in payload:
-        raise HTTPException(status_code=401, detail="登录凭证无效或已过期，请重新登录")
-    user = db.query(User).filter(User.id == int(payload["sub"])).first()
-    if not user:
-        raise HTTPException(status_code=401, detail="用户不存在")
-    return user
+@router.post('/research/recent')
+def api_research_visit(req: RecentStock, current_user: User = Depends(get_current_user),
+                       db: Session = Depends(get_db)):
+    _record_research(db, current_user.id, req.market.lower(), req.code, req.name)
+    db.commit()
+    return {"ok": True}
+
+
+@router.get('/research/recent')
+def api_research_recent(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    recent = db.query(RecentResearch).filter(RecentResearch.user_id == current_user.id)
+    stocks = recent.order_by(RecentResearch.viewed_at.desc()).limit(5).all()
+    reports = recent.join(ChatMessage, RecentResearch.report_id == ChatMessage.id).join(
+        ChatThread, ChatThread.id == ChatMessage.thread_id).filter(ChatThread.user_id == current_user.id).add_columns(
+        ChatMessage.created_at).order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc()).limit(5).all()
+    return {
+        "stocks": [{"code": s.code, "market": s.market, "name": s.name,
+                    "viewed_at": iso_utc(s.viewed_at)} for s in stocks],
+        "reports": [{"code": s.code, "market": s.market, "name": s.name, "report_id": s.report_id,
+                     "created_at": iso_utc(created_at)} for s, created_at in reports],
+    }
+
+
+@router.get('/research/reports/{report_id}')
+def api_research_report(report_id: int, current_user: User = Depends(get_current_user),
+                        db: Session = Depends(get_db)):
+    msg = db.query(ChatMessage).join(RecentResearch, RecentResearch.report_id == ChatMessage.id).join(
+        ChatThread, ChatThread.id == ChatMessage.thread_id).filter(
+        ChatThread.user_id == current_user.id, RecentResearch.user_id == current_user.id, ChatMessage.id == report_id).first()
+    if not msg:
+        raise HTTPException(status_code=404, detail="未找到该报告")
+    snapshot = json.loads(msg.stock_data)
+    verification = snapshot.pop("verification", None)
+    return {"id": msg.id, "thread_id": msg.thread_id, "content": msg.content,
+            "created_at": iso_utc(msg.created_at), "stock_data": snapshot, "verification": verification}
 
 
 @router.get('/chat/threads/{thread_id}/watches')
-def api_thread_watches(thread_id: str):
+def api_thread_watches(thread_id: str,
+                       db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """List the thread's watch list (M5)."""
+    _owned_thread(db, thread_id, current_user.id)
     return list_watches(thread_id)
 
 
 @router.post('/chat/threads/{thread_id}/watches')
-def api_add_thread_watch(thread_id: str, req: WatchRequest):
+def api_add_thread_watch(thread_id: str, req: WatchRequest,
+                         db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """Register a stock for the thread's watch list (M5)."""
+    _owned_thread(db, thread_id, current_user.id)
     return register_watch(thread_id, req.code, req.market, req.name)
 
 
 @router.delete('/chat/threads/{thread_id}/watches')
-def api_delete_thread_watch(thread_id: str, code: str = Query(...)):
+def api_delete_thread_watch(thread_id: str, code: str = Query(...), market: str = Query(...),
+                            db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """Remove a stock from the thread's watch list (M5)."""
-    ok = delete_watch(thread_id, code)
+    _owned_thread(db, thread_id, current_user.id)
+    ok = delete_watch(thread_id, code, market)
     if not ok:
         raise HTTPException(status_code=404, detail='盯盘记录不存在')
     return {"ok": True}
 
 
 @router.post('/chat/threads/{thread_id}/watches/refresh')
-async def api_refresh_thread_watch(thread_id: str, req: RefreshRequest):
-    """Manually re-evaluate one watch and push an advice update (M5)."""
-    return await get_watch_monitor().refresh_now(thread_id, req.code)
+async def api_refresh_thread_watch(thread_id: str, req: RefreshRequest,
+                                   db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """Manually re-evaluate one watch and regenerate its advice (M5)."""
+    _owned_thread(db, thread_id, current_user.id)
+    return await get_signal_monitor().refresh_now(thread_id, req.code, req.market)
 
 
-@router.get('/chat/threads/{thread_id}/stream')
-async def api_thread_stream(thread_id: str, interval: int = Query(0, ge=0, le=60)):
-    """SSE stream of realtime conversation events (M5): advice_update etc."""
-    broker = get_thread_broker()
-    queue = broker.subscribe(thread_id)
-    if interval >= 3:
-        get_watch_monitor().set_interval(interval)
+@router.get('/signals/stream')
+async def api_signals_stream(codes: str = Query(''),
+                             deep: int = Query(0, ge=0, le=1),
+                             db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """SSE stream of live factor scores and advice for the signal board.
+
+    Replaces the old per-thread conversation stream: advice is delivered to the board,
+    never appended to the chat timeline. Pushes an initial snapshot immediately so the
+    panel never renders blank, then one `signals` frame per monitor round plus `advice`
+    frames as they are generated. Emits ': ping' heartbeats when idle.
+    """
+    monitor = get_signal_monitor()
+    hub = get_signal_hub()
+    user_id = current_user.id
+    db.close()  # 长连接不占用数据库连接
+    wanted = {c.strip() for c in codes.split(',') if c.strip()}
+
+    def matches(item):
+        return not wanted or f"{item['market']}:{item['code']}" in wanted
 
     async def gen():
+        queue = hub.subscribe(user_id, deep=bool(deep))
         try:
-            yield _sse({"type": "watch_connected", "thread_id": thread_id})
+            # Initial snapshot from cache (may be empty until the first monitor round)
+            yield _sse({"type": "signals", "ts": int(time.time()),
+                        "signals": monitor.cached(user_id, list(wanted) or None)})
             while True:
                 try:
-                    event = await asyncio.wait_for(queue.get(), timeout=15)
-                    yield _sse(event)
+                    frame = await asyncio.wait_for(queue.get(), timeout=15)
                 except asyncio.TimeoutError:
                     yield ": ping\n\n"
+                    continue
+                if frame.get("type") == "signals":
+                    frame = {**frame, "signals": [s for s in frame["signals"] if matches(s)]}
+                elif frame.get("type") == "advice" and not matches(frame):
+                    continue
+                yield _sse(frame)
         finally:
-            broker.unsubscribe(thread_id, queue)
+            hub.unsubscribe(queue)
 
     return StreamingResponse(
         gen(),
@@ -654,6 +823,19 @@ async def api_thread_stream(thread_id: str, interval: int = Query(0, ge=0, le=60
             "Connection": "keep-alive",
         },
     )
+
+
+@router.get('/conclusions')
+def api_conclusions(code: str, market: str, limit: int = Query(20, ge=1, le=100),
+                    current_user: User = Depends(get_current_user)):
+    """Conclusion version history for one stock (L3: traceable view changes)."""
+    return {"code": code, "items": list_conclusions(code, market, current_user.id, limit)}
+
+
+@router.get('/conclusions/diff')
+def api_conclusions_diff(code: str, market: str, current_user: User = Depends(get_current_user)):
+    """Compare the two most recent conclusions for one stock."""
+    return diff_conclusions(code, market, current_user.id)
 
 
 @router.post('/auth/register')
@@ -719,68 +901,29 @@ def api_change_password(req: ChangePasswordRequest,
 
 # --- Watchlist endpoints ---
 @router.get('/watchlist')
-def api_watchlist(db: Session = Depends(get_db)):
-    items = db.query(WatchlistItem).filter(WatchlistItem.is_active == True).order_by(
+def api_watchlist(db: Session = Depends(get_db),
+                  current_user: User = Depends(get_current_user)):
+    items = db.query(WatchlistItem).filter_by(user_id=current_user.id, is_active=True).order_by(
         WatchlistItem.added_at.desc()).all()
     return [{'id': i.id, 'code': i.code, 'name': i.name, 'market': i.market} for i in items]
 
 
-# --- 微信小程序登录 ---
-class WxLoginRequest(BaseModel):
-    code: str
-
-@router.post('/auth/wx-login')
-def wx_login(req: WxLoginRequest, db: Session = Depends(get_db)):
-    from curl_cffi import requests as wx_req
-    wx_appid = os.getenv("WX_APPID", "")
-    wx_secret = os.getenv("WX_SECRET", "")
-    if not wx_appid or not wx_secret:
-        raise HTTPException(500, "WX_APPID/WX_SECRET not configured in .env")
-    wx_url = f"https://api.weixin.qq.com/sns/jscode2session?appid={wx_appid}&secret={wx_secret}&js_code={req.code}&grant_type=authorization_code"
-    resp = wx_req.get(wx_url, impersonate="chrome")
-    wx_data = resp.json()
-    if "errcode" in wx_data and wx_data["errcode"] != 0:
-        raise HTTPException(400, f"wx login failed: {wx_data.get('errmsg', '')}")
-    openid = wx_data["openid"]
-    wx_username = f"wx_{openid}"
-    user = db.query(User).filter(User.username == wx_username).first()
-    if not user:
-        from ..services.auth_service import hash_password, create_access_token
-        user = User(username=wx_username, nickname="微信用户", password_hash="")
-        db.add(user)
-        db.commit()
-        db.refresh(user)
-    token = create_access_token({"sub": str(user.id), "username": user.username})
-    return {"token": token, "user_id": str(user.id), "nickname": user.nickname}
-
-
 @router.post('/watchlist')
 def api_add_watchlist(code: str = Query(...), name: str = Query(...), market: str = Query('sz'),
-                      db: Session = Depends(get_db)):
-    existing = db.query(WatchlistItem).filter(WatchlistItem.code == code).first()
-    if existing:
-        existing.is_active = True
-    else:
-        item = WatchlistItem(code=code, name=name, market=market)
-        db.add(item)
+                      db: Session = Depends(get_db),
+                      current_user: User = Depends(get_current_user)):
+    stmt = insert(WatchlistItem).values(user_id=current_user.id, code=code, name=name, market=market, is_active=True)
+    db.execute(stmt.on_conflict_do_update(
+        index_elements=["user_id", "market", "code"],
+        set_={"name": name, "is_active": True},
+    ))
     db.commit()
     return {'ok': True}
 
 
 @router.get('/watchlist/quotes')
 def api_watchlist_quotes(codes: list[str] = Query(...)):
-    results = []
-    # Known index codes and their markets
-    INDEX_CODES = {"000001": "sh", "000300": "sh", "000688": "sh", "399001": "sz", "399006": "sz"}
-    for code in codes:
-        if code in INDEX_CODES:
-            market = INDEX_CODES[code]
-        else:
-            market = "sh" if code.startswith(("6", "9")) else "sz"
-        q = get_realtime_quote(code, market)
-        if q:
-            results.append(q)
-    return results
+    return list(get_batch_quotes(codes).values())
 
 
 def _sse(data: dict) -> str:
@@ -798,6 +941,8 @@ async def api_quotes_stream(codes: str = Query(''), interval: int = Query(0, ge=
     from ..services.quote_poller import get_quote_poller
 
     wanted = [c.strip() for c in codes.split(',') if c.strip()]
+    if not wanted:
+        raise HTTPException(status_code=400, detail="请指定订阅的行情代码")
     poller = get_quote_poller()
     poller.register_codes(wanted)
     sub_id, queue = poller.add_subscriber(interval)
@@ -805,14 +950,15 @@ async def api_quotes_stream(codes: str = Query(''), interval: int = Query(0, ge=
     async def gen():
         try:
             # Initial snapshot (may be empty until the first poll round fills cache)
-            yield _sse(poller.snapshot(wanted if wanted else None))
+            yield _sse(poller.snapshot(wanted))
             wanted_set = set(wanted)
             while True:
                 try:
                     msg = await asyncio.wait_for(queue.get(), timeout=15)
                     quotes = msg.get("quotes", [])
                     if wanted_set:
-                        quotes = [q for q in quotes if q.get("code") in wanted_set]
+                        quotes = [q for q in quotes if q["code"] in wanted_set
+                                  or f"{q['market']}:{q['code']}" in wanted_set]
                     if quotes:
                         yield _sse({"type": "quotes", "ts": msg.get("ts", 0), "quotes": quotes})
                 except asyncio.TimeoutError:
@@ -833,27 +979,30 @@ async def api_quotes_stream(codes: str = Query(''), interval: int = Query(0, ge=
 
 
 @router.get('/history')
-def api_history(db: Session = Depends(get_db), limit: int = Query(50, ge=1, le=200)):
-    records = db.query(AnalysisCache).order_by(AnalysisCache.created_at.desc()).limit(limit).all()
+def api_history(db: Session = Depends(get_db), limit: int = Query(50, ge=1, le=200),
+                current_user: User = Depends(get_current_user)):
+    records = db.query(AnalysisCache).filter_by(user_id=current_user.id).order_by(AnalysisCache.created_at.desc()).limit(limit).all()
     return [{"id": r.id, "stock_code": r.stock_code, "stock_name": r.stock_name,
              "user_message": r.user_message or "", "content": r.content,
-             "created_at": r.created_at.isoformat() if r.created_at else ""}
+             "created_at": iso_utc(r.created_at)}
             for r in records]
 
 
 @router.get('/conversations')
-def api_conversations(db: Session = Depends(get_db), limit: int = Query(50, ge=1, le=200)):
+def api_conversations(db: Session = Depends(get_db), limit: int = Query(50, ge=1, le=200),
+                      current_user: User = Depends(get_current_user)):
     """Get conversation history."""
-    records = db.query(AnalysisCache).order_by(AnalysisCache.created_at.desc()).limit(limit).all()
+    records = db.query(AnalysisCache).filter_by(user_id=current_user.id).order_by(AnalysisCache.created_at.desc()).limit(limit).all()
     return [{"id": r.id, "stock_code": r.stock_code, "stock_name": r.stock_name,
              "user_message": r.user_message or "", "content": r.content,
-             "created_at": r.created_at.isoformat() if r.created_at else ""}
+             "created_at": iso_utc(r.created_at)}
             for r in records]
 
 
 @router.delete('/watchlist')
-def api_remove_watchlist(code: str = Query(...), db: Session = Depends(get_db)):
-    item = db.query(WatchlistItem).filter(WatchlistItem.code == code).first()
+def api_remove_watchlist(code: str, market: str, db: Session = Depends(get_db),
+                         current_user: User = Depends(get_current_user)):
+    item = db.query(WatchlistItem).filter_by(user_id=current_user.id, market=market, code=code).first()
     if item:
         item.is_active = False
         db.commit()
@@ -863,9 +1012,10 @@ def api_remove_watchlist(code: str = Query(...), db: Session = Depends(get_db)):
 # --- User profile endpoints ---
 
 @router.get('/user/profile')
-def api_get_user_profile(db: Session = Depends(get_db)):
+def api_get_user_profile(db: Session = Depends(get_db),
+                         current_user: User = Depends(get_current_user)):
     """Get user investment profile."""
-    profile = get_or_create_profile(db)
+    profile = get_or_create_profile(db, user_id=current_user.id)
     return {
         "investment_style": profile.investment_style,
         "risk_preference": profile.risk_preference,
@@ -875,10 +1025,11 @@ def api_get_user_profile(db: Session = Depends(get_db)):
 
 
 @router.put('/user/profile')
-def api_update_user_profile(req: UserProfileUpdate, db: Session = Depends(get_db)):
+def api_update_user_profile(req: UserProfileUpdate, db: Session = Depends(get_db),
+                            current_user: User = Depends(get_current_user)):
     """Update user investment profile."""
     profile = update_profile(
-        db,
+        db, user_id=current_user.id,
         investment_style=req.investment_style,
         risk_preference=req.risk_preference,
         focus_industries=req.focus_industries,
@@ -934,68 +1085,71 @@ def api_global_indices():
 
 # --- Portfolio endpoints ---
 @router.get('/portfolio')
-def api_get_portfolio(db: Session = Depends(get_db)):
-    portfolio = get_portfolio_with_prices(db)
+def api_get_portfolio(db: Session = Depends(get_db),
+                      current_user: User = Depends(get_current_user)):
+    portfolio = get_portfolio_with_prices(db, user_id=current_user.id)
     if not portfolio:
-        return {"id": None, "name": "", "items": [], "total_value": 0, "total_cost": 0, "total_profit": 0, "total_profit_pct": 0}
+        return {"id": None, "name": "", "items": [], "total_value": 0, "total_cost": 0,
+                "total_profit": 0, "total_profit_pct": None, "total_daily_return": None}
     return portfolio
 
 
 @router.post('/portfolio/upload')
-async def api_upload_portfolio(file: UploadFile = File(...), db: Session = Depends(get_db)):
+async def api_upload_portfolio(file: UploadFile = File(...),
+                               current_user: User = Depends(get_current_user)):
     if not file.content_type or not file.content_type.startswith('image/'):
-        raise HTTPException(status_code=400, detail='File must be an image')
+        raise HTTPException(status_code=400, detail="请选择一张持仓截图")
 
-    content = await file.read()
+    content = await file.read(10 * 1024 * 1024 + 1)
     if len(content) > 10 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail='File too large (max 10MB)')
-
-    os.makedirs(UPLOAD_DIR, exist_ok=True)
-    ext = file.filename.split('.')[-1] if file.filename else 'jpg'
-    filename = f"{uuid.uuid4().hex}.{ext}"
-    filepath = os.path.join(UPLOAD_DIR, filename)
-
-    with open(filepath, "wb") as f:
-        f.write(content)
-
-    image_b64 = base64.b64encode(content).decode('utf-8')
-
+        raise HTTPException(status_code=400, detail="图片不能超过 10 MB")
     try:
-        recognized = recognize_portfolio(image_b64)
+        recognized = await asyncio.to_thread(recognize_portfolio, content)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-
-    recognized = update_current_prices(recognized)
-
-    return {"items": recognized, "image_path": filepath}
+    return {"items": recognized}
 
 
 @router.put('/portfolio/items')
-def api_update_portfolio_items(req: PortfolioUpdateRequest, db: Session = Depends(get_db)):
-    items = [item.dict() for item in req.items]
-    portfolio = save_portfolio_items(db, items)
+def api_update_portfolio_items(req: PortfolioUpdateRequest, db: Session = Depends(get_db),
+                               current_user: User = Depends(get_current_user)):
+    items = [item.model_dump(mode="json") for item in req.items]
+    try:
+        portfolio = save_portfolio_items(db, items, user_id=current_user.id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     return {"ok": True, "id": portfolio.id}
 
 
+@router.delete('/portfolio/items/{item_id}')
+def api_remove_portfolio_item(item_id: int, db: Session = Depends(get_db),
+                              current_user: User = Depends(get_current_user)):
+    if not remove_portfolio_item(db, item_id, user_id=current_user.id):
+        raise HTTPException(status_code=404, detail="未找到该持仓")
+    return {"ok": True}
+
+
 @router.get('/portfolio/risk')
-def api_portfolio_risk(db: Session = Depends(get_db)):
+def api_portfolio_risk(db: Session = Depends(get_db),
+                       current_user: User = Depends(get_current_user)):
     """Get portfolio risk metrics: Sharpe ratio and max drawdown."""
-    risk = calc_portfolio_risk(db)
+    risk = calc_portfolio_risk(db, user_id=current_user.id)
     return risk
 
 @router.get('/portfolio/diagnosis')
-def api_portfolio_diagnosis(db: Session = Depends(get_db)):
+def api_portfolio_diagnosis(db: Session = Depends(get_db),
+                            current_user: User = Depends(get_current_user)):
     """Get portfolio diagnosis: concentration, per-item signal lights, summary."""
-    diagnosis = calc_portfolio_diagnosis(db)
+    diagnosis = calc_portfolio_diagnosis(db, user_id=current_user.id)
     return diagnosis
 
 
 @router.get('/alerts')
-def api_get_alerts():
+def api_get_alerts(current_user: User = Depends(get_current_user)):
     """Get latest monitor alerts from alerts.json."""
     import json as _json
     from pathlib import Path as _Path
-    alerts_file = _Path(__file__).resolve().parent.parent.parent / "data" / "alerts.json"
+    alerts_file = _Path(__file__).resolve().parent.parent.parent / "data" / f"alerts-{current_user.id}.json"
     if not alerts_file.exists():
         return {"alerts": [], "updated_at": None}
     try:
@@ -1006,262 +1160,7 @@ def api_get_alerts():
 
 
 @router.delete('/portfolio')
-def api_delete_portfolio(db: Session = Depends(get_db)):
-    success = delete_portfolio(db)
+def api_delete_portfolio(db: Session = Depends(get_db),
+                         current_user: User = Depends(get_current_user)):
+    success = delete_portfolio(db, user_id=current_user.id)
     return {"ok": success}
-
-
-# --- Phase 5: OpenAI-compatible /v1/chat/completions (WeChat) ---
-
-@wechat_router.post("/v1/chat/completions")
-async def v1_chat_completions(request: Request):
-    """
-    OpenAI-compatible chat completions endpoint for OpenClaw WeChat integration.
-    Accepts any valid JSON body to avoid Pydantic strict validation on OpenClaw's rich payloads.
-    """
-    logger = _get_wechat_logger()
-    start_time = time.time()
-
-    # Parse raw body to avoid Pydantic strict validation
-    try:
-        body = await request.json()
-    except Exception:
-        return {"error": {"message": "Invalid JSON body", "type": "invalid_request"}}
-
-    # Optional API key auth
-    if WECHAT_WEBHOOK_API_KEY:
-        auth_header = request.headers.get("Authorization", "")
-        if auth_header != f"Bearer {WECHAT_WEBHOOK_API_KEY}":
-            return {"error": {"message": "Unauthorized", "type": "auth_error"}}
-
-    # Extract user identity
-    user_id = body.get("user", "")
-    if not user_id:
-        client_ip = request.client.host if request.client else "unknown"
-        user_id = hashlib.md5(client_ip.encode()).hexdigest()[:12]
-    thread_id = f"wechat:{user_id}"
-
-    # Extract messages: handle both simple and complex message formats
-    raw_messages = body.get("messages", [])
-    
-    # Find system prompt and last user message
-    system_prompt = ""
-    user_messages = []
-    conversation_history = []
-    
-    for i, m in enumerate(raw_messages):
-        role = m.get("role", "")
-        content = m.get("content", "")
-        
-        # Extract text content (handle both string and array content)
-        if isinstance(content, list):
-            text_parts = [c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text"]
-            content = "".join(text_parts)
-        if not isinstance(content, str):
-            content = ""
-        
-        if role == "system":
-            system_prompt = content
-        elif role == "user" and content:
-            user_messages.append({"index": i, "content": content})
-        elif role in ("user", "assistant") and content:
-            conversation_history.append({"role": role, "content": content})
-    
-    if not user_messages:
-        return {"error": {"message": "No user message found", "type": "invalid_request"}}
-    
-    # Last user message is the current query
-    current_message = user_messages[-1]["content"]
-    # Strip OpenClaw metadata prefix (e.g. "Conversation info (untrusted metadata):\n```json\n...\n```")
-    meta_pattern = r"^Conversation info \(untrusted metadata\):\s*```json\s*\{[^`]*?\}\s*```\s*"
-    current_message = re.sub(meta_pattern, "", current_message, flags=re.DOTALL).strip()
-    # Exclude the last user message from conversation history
-    last_user_idx = user_messages[-1]["index"]
-    conversation_history = [m for m in conversation_history 
-                           if m.get("_idx", raw_messages.index(m)) < last_user_idx]
-
-        # DEBUG: log raw messages structure for troubleshooting
-    logger.debug(f"RAW messages count={len(raw_messages)}")
-    for mi, m in enumerate(raw_messages[:5]):
-        c = m.get("content", "")
-        if isinstance(c, list):
-            parts = [p.get("text","")[:60] if isinstance(p,dict) else str(p)[:60] for p in c[:3]]
-            logger.debug(f"  msg[{mi}] role={m.get('role','?')} content_type=list parts={parts}")
-        else:
-            logger.debug(f"  msg[{mi}] role={m.get('role','?')} content={str(c)[:80]}")
-
-    stream = body.get("stream", False)
-    model = body.get("model", "zhigu-chat")
-
-    logger.info(
-        f"REQ user={user_id} thread={thread_id} "
-        f"msg={current_message[:100]} history_len={len(conversation_history)} "
-        f"stream={stream} sys_prompt_len={len(system_prompt)}"
-    )
-
-    if stream:
-        async def stream_response():
-            full_reply = ""
-            stock_data_meta = None
-
-            try:
-                async for chunk in chat_agent_stream(
-                    user_message=current_message,
-                    conversation_history=conversation_history,
-                    thread_id=thread_id,
-                ):
-                    chunk_str = chunk if isinstance(chunk, str) else chunk
-                    if chunk_str.startswith(":__meta__"):
-                        try:
-                            meta_json = chunk_str[len(":__meta__"):]
-                            stock_data_meta = json.loads(meta_json)
-                            full_reply = stock_data_meta.get("full_reply", "")
-                        except json.JSONDecodeError:
-                            pass
-                        continue
-                    yield chunk_str.encode("utf-8") if isinstance(chunk_str, str) else chunk_str
-
-            finally:
-                elapsed = (time.time() - start_time) * 1000
-                logger.info(
-                    f"RES user={user_id} thread={thread_id} "
-                    f"reply_len={len(full_reply)} elapsed={elapsed:.0f}ms "
-                    f"stream=1"
-                )
-
-                if full_reply:
-                    asyncio.create_task(_persist_stream_message(
-                        thread_id=thread_id,
-                        user_message=current_message,
-                        full_reply=full_reply,
-                        stock_data_meta=stock_data_meta,
-                    ))
-
-        return StreamingResponse(
-            stream_response(),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-            },
-        )
-    else:
-        try:
-            result = await chat_agent(
-                user_message=current_message,
-                conversation_history=conversation_history,
-                thread_id=thread_id,
-            )
-            reply = result.get("reply", "")
-
-            elapsed = (time.time() - start_time) * 1000
-            logger.info(
-                f"RES user={user_id} thread={thread_id} "
-                f"reply_len={len(reply)} elapsed={elapsed:.0f}ms "
-                f"stream=0"
-            )
-
-            sd = {
-                "stock_code": result.get("stock_code", ""),
-                "stock_name": result.get("stock_name", ""),
-                "type": result.get("type", "general"),
-                "quote": result.get("quote"),
-                "kline": result.get("kline"),
-                "indicators": result.get("indicators"),
-            }
-            asyncio.create_task(_persist_stream_message(
-                thread_id=thread_id,
-                user_message=current_message,
-                full_reply=reply,
-                stock_data_meta=sd,
-            ))
-
-            return {
-                "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
-                "object": "chat.completion",
-                "created": int(time.time()),
-                "model": model,
-                "choices": [{
-                    "index": 0,
-                    "message": {"role": "assistant", "content": reply},
-                    "finish_reason": "stop",
-                }],
-            }
-
-        except Exception as e:
-            logger.error(f"ERR user={user_id} thread={thread_id} error={e}")
-            return {"error": {"message": "服务暂时不可用，请稍后再试", "type": "api_error"}}
-
-async def _persist_stream_message(
-    thread_id: str,
-    user_message: str,
-    full_reply: str,
-    stock_data_meta: dict = None,
-):
-    """Async background task: persist chat to DB + ChromaDB."""
-    db = SessionLocal()
-    try:
-        # Ensure thread exists
-        thread = db.query(ChatThread).filter(ChatThread.id == thread_id).first()
-        if not thread:
-            title = user_message[:50]
-            thread = ChatThread(id=thread_id, title=title)
-            db.add(thread)
-        else:
-            # Auto-generate title if still default
-            if (not thread.title or thread.title == user_message[:50]) and full_reply:
-                try:
-                    title = await generate_title(user_message, full_reply)
-                    thread.title = title
-                except Exception:
-                    pass
-
-        # Save user message
-        user_msg = ChatMessage(thread_id=thread_id, role="user", content=user_message)
-        db.add(user_msg)
-
-        # Save assistant message
-        sd = stock_data_meta or {}
-        stock_data_json = json.dumps({
-            "stock_code": sd.get("stock_code", ""),
-            "stock_name": sd.get("stock_name", ""),
-            "market": sd.get("market", ""),
-            "quote": sd.get("quote"),
-            "kline": sd.get("kline"),
-            "indicators": sd.get("indicators"),
-        }, ensure_ascii=False) if sd.get("type") == "stock" else ""
-
-        assistant_msg = ChatMessage(
-            thread_id=thread_id,
-            role="assistant",
-            content=full_reply,
-            stock_code=sd.get("stock_code", ""),
-            stock_name=sd.get("stock_name", ""),
-            stock_data=stock_data_json,
-        )
-        db.add(assistant_msg)
-        db.commit()
-
-        # ChromaDB memory (best-effort, non-blocking already)
-        if sd.get("stock_code") and sd.get("stock_name"):
-            try:
-                store_memory(
-                    stock_code=sd["stock_code"],
-                    stock_name=sd["stock_name"],
-                    user_message=user_message,
-                    analysis_content=full_reply,
-                )
-            except Exception:
-                pass
-
-    except Exception as e:
-        logger = logging.getLogger("wechat")
-        logger.error(f"PERSIST error thread={thread_id}: {e}")
-    finally:
-        db.close()
-
-
-
-
-

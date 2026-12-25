@@ -1,9 +1,10 @@
-﻿"""Stock data service using akshare + direct eastmoney API."""
+"""Stock data service using akshare + direct eastmoney API."""
 import akshare as ak
 from curl_cffi import requests
 import pandas as pd
+import re
 from typing import Optional
-from ..config import QUOTE_POLL_CHUNK_SIZE
+from ..config import QUOTE_POLL_CHUNK_SIZE, KLINE_TOLERANCE_PCT
 from .cache_utils import memo_ttl
 
 
@@ -15,13 +16,14 @@ def _safe_float(v, default: float = 0.0) -> float:
         return default
 
 @memo_ttl(120)
-def _suggest_a_shares(query: str) -> list[dict]:
+def _suggest_a_shares(query: str) -> Optional[list[dict]]:
     """Tencent suggest API: matches code, name, full pinyin and pinyin initials."""
     try:
-        r = requests.get("https://smartbox.gtimg.cn/s3/", params={"q": query, "t": "all"}, timeout=8)
+        r = requests.get("https://smartbox.gtimg.cn/s3/", params={"q": query, "t": "all"}, timeout=3)
+        r.raise_for_status()
         body = r.content.decode("gbk", "ignore").split('"')[1]
-    except Exception:
-        return []
+    except (requests.RequestsError, IndexError):
+        return None
     hits = []
     for entry in body.split("^"):
         parts = entry.split("~")
@@ -40,508 +42,438 @@ def _suggest_a_shares(query: str) -> list[dict]:
     return hits
 
 
+@memo_ttl(3600)
+def _a_share_directory():
+    return ak.stock_info_a_code_name()[["code", "name"]].dropna()
+
+
 def search_stocks(keyword: str) -> list[dict]:
     """Search A-share stocks by code, name or pinyin (falls back to code/name match)."""
-    keyword = keyword.strip()
+    keyword = keyword.strip().lower()
     if not keyword:
         return []
+    qualified = re.fullmatch(r"(sh|sz)\s*(\d{6})|(\d{6})\.(sh|sz)", keyword)
+    market = ""
+    if qualified:
+        market = qualified[1] or qualified[4]
+        keyword = qualified[2] or qualified[3]
     hits = _suggest_a_shares(keyword)
-    if hits:
-        return hits[:20]
+    # Only download the fallback directory on outage, never for an empty suggestion list.
+    if hits is None:
+        if keyword.isascii() and not keyword.isdigit():
+            return []
+        try:
+            df = _a_share_directory()
+            mask = df["name"].str.contains(keyword, case=False, regex=False) | df["code"].str.contains(keyword, regex=False)
+            hits = [{"code": code, "name": name, "market": "sh" if code.startswith("6") else "sz"}
+                    for code, name in df[mask].itertuples(index=False, name=None)
+                    if code.startswith(("0", "3", "6"))]
+        except Exception:
+            return []
+    if market:
+        hits = [item for item in hits if item["market"] == market and item["code"] == keyword]
+    return hits[:20]
+
+
+_CN_INDICES = ("1.000001", "0.399001", "0.399006", "1.000688", "1.000300")
+_GLOBAL_INDEX_SYMBOLS = {
+    "100.HSI": ("hk", "rt_hkHSI"), "100.HSCEI": ("hk", "rt_hkHSCEI"),
+    "100.DJIA": ("us", "int_dji"), "100.NDX": ("us", "int_nasdaq"),
+    "100.SPX": ("us", "int_sp500"), "100.N225": ("jp", "int_nikkei"),
+    "100.FTSE": ("uk", "int_ftse"), "100.GDAXI": ("de", "int_dax30"),
+    "100.KS11": ("kr", "znb_KOSPI"), "100.TWII": ("tw", "znb_TWJQ"),
+}
+
+
+def _security(code: str, market: str) -> tuple[str, str]:
+    """Resolve EastMoney secid and market together. 000001 exists on both exchanges."""
+    if code in _GLOBAL_INDEX_SYMBOLS:
+        return code, _GLOBAL_INDEX_SYMBOLS[code][0]
+    prefix, sep, number = code.rpartition(".")
+    if len(number) != 6 or not number.isdigit():
+        return "", ""
+    if sep:
+        if prefix not in ("0", "1"):
+            return "", ""
+        return code, "sh" if prefix == "1" else "sz"
+    if market.lower() not in ("", "sz", "sh"):
+        return "", ""
+    if market.lower() == "sh" or code.startswith(("6", "9")):
+        return "1." + code, "sh"
+    return "0." + code, "sz"
+
+
+def _number(value) -> Optional[float]:
+    parsed = _safe_float(value, None)
+    return parsed if pd.notna(parsed) and abs(parsed) < float("inf") else None
+
+
+def _quote_time(value) -> Optional[str]:
+    """EastMoney sends epoch seconds. Sina sends China-local dates and times."""
+    from ..utils.time import iso_utc
+
+    if not value:
+        return None
     try:
-        df = ak.stock_info_a_code_name()
-        mask = df["name"].str.contains(keyword, na=False) | df["code"].str.contains(keyword, na=False)
-        results = df[mask].head(20)
-        return [{"code": r["code"], "name": r["name"]} for _, r in results.iterrows()]
-    except Exception:
-        return []
+        ts = (pd.Timestamp(value, tz="Asia/Shanghai") if isinstance(value, str) and not value.isdigit()
+              else pd.Timestamp(int(value), unit="s", tz="UTC"))
+        return iso_utc(ts.to_pydatetime()) if pd.notna(ts) else None
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def _em_quotes(secids: list[str]) -> dict[str, dict]:
+    """fltt=2 already returns decimal prices. Match f13 (exchange) as well as f12 (code)."""
+    params = {
+        "fltt": 2, "fields": "f2,f3,f4,f5,f6,f8,f12,f13,f14,f15,f16,f17,f18,f124",
+        "secids": ",".join(secids),
+    }
+    r = requests.get("https://push2.eastmoney.com/api/qt/ulist.np/get", params=params,
+                     headers={"Referer": "https://quote.eastmoney.com"}, timeout=8)
+    r.raise_for_status()
+    results = {}
+    for item in (r.json().get("data") or {}).get("diff") or []:
+        secid = f"{item.get('f13')}.{item.get('f12')}"
+        if secid not in secids:
+            continue
+        price, pct, change = (_number(item.get(key)) for key in ("f2", "f3", "f4"))
+        if not price or price < 0 or pct is None or change is None:
+            continue
+        results[secid] = {
+            "name": str(item.get("f14", "")), "price": price,
+            "change_pct": pct, "change_amount": change,
+            "volume": _number(item.get("f5")), "amount": _number(item.get("f6")),
+            "turnover": _number(item.get("f8")), "high": _number(item.get("f15")),
+            "low": _number(item.get("f16")), "open": _number(item.get("f17")),
+            "pre_close": _number(item.get("f18")),
+            "source": "东方财富", "as_of": _quote_time(item.get("f124")),
+        }
+    return results
+
+
+def _sina_quote(secid: str, market: str, *, allow_pre_close: bool = False) -> Optional[dict]:
+    domestic = market in ("sh", "sz")
+    symbol = market + secid[2:] if domestic else _GLOBAL_INDEX_SYMBOLS[secid][1]
+    r = requests.get(f"https://hq.sinajs.cn/list={symbol}",
+                     headers={"Referer": "https://finance.sina.com.cn"}, timeout=8)
+    r.raise_for_status()
+    row = r.content.decode("gb18030").strip()
+    if not row.startswith(f'var hq_str_{symbol}="'):
+        return None
+    fields = row.split('"')[1].split(",")
+    opened = high = low = volume = amount = timestamp = None
+    if domestic:
+        # Full SH/SZ quotes include actual OHLC and timestamps for indices as well.
+        name = fields[0]
+        opened, prev, price, high, low = map(_number, fields[1:6])
+        # 盘前最新价可能为零。昨收只供持仓估值，不推送为实时成交价。
+        if allow_pre_close and not price and prev and prev > 0:
+            return {"name": name, "price": prev, "pre_close": prev, "as_of": None,
+                    "change_amount": None, "change_pct": None, "source": "新浪财经 · 昨收价"}
+        if not price or not prev:
+            return None
+        change, pct = price - prev, (price - prev) / prev * 100
+        volume, amount = map(_number, fields[8:10])
+        if volume is not None and not symbol.startswith("sh000"):
+            volume /= 100  # Sina SH indices use lots, SZ indices and equities use shares.
+        if len(fields) > 31:
+            timestamp = _quote_time(f"{fields[30]} {fields[31]}")
+    elif symbol.startswith("rt_"):
+        name = fields[1]
+        opened, prev, high, low, price, change, pct = map(_number, fields[2:9])
+        if len(fields) > 18:
+            timestamp = _quote_time(f"{fields[17]} {fields[18]}")
+    else:
+        name = fields[0]
+        price, change, pct = map(_number, fields[1:4])
+        prev = round(price - change, 4) if price and change is not None else None
+        if symbol.startswith("znb_") and len(fields) >= 12:
+            opened, prev, high, low = map(_number, fields[8:12])
+            timestamp = _quote_time(f"{fields[6]} {fields[7]}")
+    if not price or price < 0 or change is None or pct is None:
+        return None
+    return {
+        "name": name, "price": price, "change_pct": round(pct, 2), "change_amount": round(change, 4),
+        "volume": volume, "amount": amount, "high": high, "low": low, "open": opened,
+        "pre_close": prev, "turnover": None, "source": "新浪财经", "as_of": timestamp,
+    }
+
+
+def get_batch_quotes(codes: list[str], *, allow_pre_close: bool = False) -> dict[str, dict]:
+    """Preserve each input key, including sh:000001 and sz:000001 in the same batch."""
+    targets = {}
+    for key in codes:
+        market, _, code = key.rpartition(":")
+        secid, market = _security(code, market)
+        if secid:
+            targets[key] = (code, market, secid)
+    secids = list(dict.fromkeys(item[2] for item in targets.values()))
+    quotes = {}
+    for start in range(0, len(secids), QUOTE_POLL_CHUNK_SIZE):
+        try:
+            quotes.update(_em_quotes(secids[start:start + QUOTE_POLL_CHUNK_SIZE]))
+        except (requests.RequestsError, ValueError, TypeError, AttributeError):
+            pass  # Retry missing instruments independently on Sina.
+    results = {}
+    for key, (code, market, secid) in targets.items():
+        if secid not in quotes:
+            try:
+                quotes[secid] = _sina_quote(secid, market, allow_pre_close=allow_pre_close)
+            except (requests.RequestsError, ValueError, IndexError, TypeError):
+                quotes[secid] = None
+        if quotes[secid]:
+            results[key] = {**quotes[secid], "code": code, "market": market}
+    return results
+
 
 @memo_ttl(5)
 def get_realtime_quote(code: str, market: str = "sz") -> Optional[dict]:
-    # Known A-share index codes -> EastMoney secids
-    index_secids = {
-        "000001": "1.000001", "399001": "0.399001", "399006": "0.399006",
-        "000688": "1.000688", "000300": "1.000300",
+    key = f"{market}:{code}"
+    return get_batch_quotes([key]).get(key)
+
+
+def _bar(date, opened, close, high, low, volume, amount, source: str) -> dict:
+    numbers = [_number(v) for v in (opened, close, high, low, volume)]
+    if None in numbers or numbers[1] <= 0:
+        raise ValueError("无效 K 线数据")
+    return {
+        "date": str(date), "open": numbers[0], "close": numbers[1],
+        "high": numbers[2], "low": numbers[3], "volume": numbers[4],
+        "amount": _number(amount), "source": source,
     }
 
-    # Global index (codes with dot like "100.HSI") -> Sina codes
-    if "." in code:
-        sina_map = {
-            "100.HSI": "rt_hkHSI", "100.HSCEI": "rt_hkHSCEI",
-            "100.DJIA": "int_dji", "100.NDX": "int_nasdaq", "100.SPX": "int_sp500",
-            "100.N225": "int_nikkei", "100.FTSE": "int_ftse", "100.GDAXI": "int_dax30",
-        }
-        sc = sina_map.get(code)
-        if sc:
-            try:
-                url = f"https://hq.sinajs.cn/list={sc}"
-                r = requests.get(url, headers={"Referer": "https://finance.sina.com.cn"}, timeout=10)
-                t = r.text
-                if '=""' not in t:
-                    parts = t.split('"')
-                    if len(parts) >= 2:
-                        fld = parts[1].split(",")
-                        if len(fld) >= 4:
-                            if sc.startswith("rt_"):
-                                if len(fld) >= 9:
-                                    nm, pr = fld[1], float(fld[2])
-                                    cp = float(fld[8]); ca = float(fld[7])
-                                else:
-                                    raise ValueError("bad hk format")
-                            else:
-                                nm, pr = fld[0], float(fld[1])
-                                ca = float(fld[2]); cp = float(fld[3])
-                            return {"code": code, "name": nm, "price": round(pr,2),
-                                    "change_pct": round(cp,2), "change_amount": round(ca,2),
-                                    "volume": 0, "amount": 0, "high": pr+abs(ca), "low": pr-abs(ca),
-                                    "open": pr-ca, "pre_close": pr-ca, "turnover": 0}
-            except Exception:
-                pass
-        return None
 
-    # A-share index: try EastMoney, fallback Sina
-    if code in index_secids:
-        # Try EastMoney
-        try:
-            secid = index_secids[code]
-            params = {"secid": secid, "fields": "f43,f57,f58,f169,f170"}
-            r = requests.get("https://push2.eastmoney.com/api/qt/stock/get", params=params, timeout=10)
-            d = r.json().get("data", {})
-            if d and d.get("f43"):
-                pr = round(float(d["f43"])/100, 2)
-                cp = round(float(d.get("f170",0))/100, 2)
-                ca = round(float(d.get("f169",0))/100, 2)
-                return {"code": code, "name": str(d.get("f58","")), "price": pr,
-                        "change_pct": cp, "change_amount": ca, "volume": 0, "amount": 0,
-                        "high": pr+abs(ca), "low": pr-abs(ca), "open": pr-ca, "pre_close": pr-ca, "turnover": 0}
-        except Exception:
-            pass
-        # Sina fallback
-        try:
-            idx_prefix = f"s_{market}" if market in ("sh","sz") else "s_sh"
-            url = f"https://hq.sinajs.cn/list={idx_prefix}{code}"
-            r = requests.get(url, headers={"Referer":"https://finance.sina.com.cn"}, timeout=10)
-            t = r.text
-            if '=""' not in t:
-                parts = t.split('"')
-                if len(parts)>=2:
-                    fld = parts[1].split(",")
-                    if len(fld)>=4:
-                        nm, pr = fld[0], float(fld[1])
-                        ca, cp = float(fld[2]), float(fld[3])
-                        return {"code":code,"name":nm,"price":round(pr,2),"change_pct":round(cp,2),
-                                "change_amount":round(ca,2),"volume":0,"amount":0,
-                                "high":pr+abs(ca),"low":pr-abs(ca),"open":pr-ca,"pre_close":pr-ca,"turnover":0}
-        except Exception:
-            pass
-        return None
+_SINA_SCALES = {"5": "5", "15": "15", "30": "30", "60": "60",
+                "101": "240", "102": "1200", "103": "7200"}
+_PERIODS = {"101": "day", "102": "week", "103": "month"}
 
-    # Regular stock: EastMoney first, Sina fallback
+
+def _fetch_tencent_kline(symbol: str, period: str, limit: int) -> list[dict]:
+    """腾讯前复权行情包括交易中的最新一根。指数使用原始行情。"""
     try:
-        # Global index support (codes with dot like "100.HSI")
-        if "." in code:
-            secid = code
-        else:
-            secid = f"1.{code}" if code.startswith(("6","9")) else f"0.{code}"
-        params = {
-            "secid": secid,
-            "fields": "f43,f44,f45,f46,f47,f48,f50,f57,f58,f60,f169,f170"
-        }
-        STOCK_API = "https://push2.eastmoney.com/api/qt/stock/get"
-        r = requests.get(STOCK_API, params=params, timeout=10)
+        r = requests.get("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
+                         params={"param": f"{symbol},{period},,,{min(limit, 1000)},qfq"}, timeout=5)
         r.raise_for_status()
-        d = r.json().get("data", {})
-        if d and d.get("f43"):
-            scale = 100 if code.startswith(("6","0","3")) else 1
-            return {
-                "code": code,
-                "name": str(d.get("f58", "")),
-                "price": round(float(d.get("f43", 0)) / scale, 2),
-                "change_pct": round(float(d.get("f170", 0)) / 100, 2),
-                "change_amount": round(float(d.get("f169", 0)) / 100, 2),
-                "volume": int(d.get("f47", 0) or 0),
-                "amount": round(float(d.get("f48", 0) or 0), 2),
-                "high": round(float(d.get("f44", 0)) / scale, 2),
-                "low": round(float(d.get("f45", 0)) / scale, 2),
-                "open": round(float(d.get("f46", 0)) / scale, 2),
-                "pre_close": round(float(d.get("f60", 0)) / scale, 2),
-                "turnover": round(float(d.get("f50", 0)) / 100, 2),
-            }
-    except Exception:
-        pass
-    # Sina fallback
+        series = (r.json().get("data") or {}).get(symbol, {})
+        rows = series.get("qfq" + period) or series.get(period) or []
+        # 长期分红会使早期前复权价格非正。只保留从最新一期向前连续有效的区间。
+        bars = []
+        for row in reversed(rows[-limit:]):
+            if min(float(v) for v in row[1:5]) <= 0:
+                break
+            bars.append(_bar(*row[:6], None, "腾讯财经"))
+        return bars[::-1]
+    except (requests.RequestsError, ValueError, TypeError, AttributeError, IndexError):
+        return []
+
+
+def _fetch_sina_kline(symbol: str, scale: str, limit: int) -> list[dict]:
+    """Sina returns shares, not lots, and does not supply turnover in this feed."""
     try:
-        prefix = "sh" if code.startswith(("6","9")) else "sz"
-        url = f"https://hq.sinajs.cn/list={prefix}{code}"
-        r = requests.get(url, headers={"Referer":"https://finance.sina.com.cn"}, timeout=10)
-        t = r.text
-        if "=" not in t or t.strip().endswith('=""'):
-            return None
-        data = t.split('"')[1].split(",")
-        if len(data) < 10:
-            return None
-        price = float(data[3])
-        pre_close = float(data[2])
-        change_pct = round((price-pre_close)/pre_close*100,2) if pre_close>0 else 0
-        return {
-            "code":code,"name":data[0],"price":price,"change_pct":change_pct,
-            "change_amount":round(price-pre_close,2),"volume":int(float(data[8])),
-            "amount":round(float(data[9]),2),"high":float(data[4]),"low":float(data[5]),
-            "open":float(data[1]),"pre_close":pre_close,"turnover":0,
-        }
-    except Exception:
-        return None
+        r = requests.get(
+            "https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData",
+            params={"symbol": symbol, "scale": scale, "ma": "no", "datalen": limit},
+            headers={"Referer": "https://finance.sina.com.cn"}, timeout=10,
+        )
+        r.raise_for_status()
+        raw = r.json()
+        if not isinstance(raw, list):
+            return []
+        return [_bar(row["day"], row["open"], row["close"], row["high"], row["low"],
+                     float(row["volume"]) / 100, row.get("amount"), "新浪财经") for row in raw[-limit:]]
+    except (requests.RequestsError, ValueError, TypeError, KeyError):
+        return []
 
 
-def get_batch_quotes(codes: list[str]) -> dict[str, dict]:
-    """Batch-fetch realtime quotes via EastMoney ulist.np/get, chunked <=50.
+def _fetch_em_latest(code: str, market: str, klt: str, limit: int = 5) -> list[dict]:
+    """Direct EastMoney feed only, so the cross-source check never compares Sina to itself."""
+    secid, _ = _security(code, market)
+    if not secid:
+        return []
+    params = {"secid": secid, "fields1": "f1,f2,f3,f4,f5,f6",
+              "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"}
+    if klt == "1":
+        endpoint = "trends2"
+        params.update(ndays="5", fields2="f51,f52,f53,f54,f55,f56,f57,f58")
+    else:
+        endpoint = "kline"
+        params.update(klt=klt, fqt="1", end="20500101", lmt=str(limit))
+    r = requests.get(f"https://push2his.eastmoney.com/api/qt/stock/{endpoint}/get", params=params,
+                     headers={"Referer": "https://quote.eastmoney.com"}, timeout=10)
+    r.raise_for_status()
+    data = r.json().get("data") or {}
+    if "market" in data and "code" in data and f"{data['market']}.{data['code']}" != secid:
+        return []
+    bars = []
+    for line in (data.get("trends" if klt == "1" else "klines") or [])[-limit:]:
+        values = line.split(",")
+        if len(values) < 7:
+            continue
+        bar = _bar(*values[:7], "东方财富")
+        if klt == "1" and len(values) >= 8:
+            bar["avg_price"] = _number(values[7])
+        bars.append(bar)
+    return bars
 
-    Returns {code: quote_dict} with the same shape as get_realtime_quote.
-    Codes that fail (or global codes) fall back to per-code get_realtime_quote.
+
+@memo_ttl(120)
+def verify_kline_consistency(code: str, market: str = "sz", klt: str = "101") -> dict:
+    """Cross-check the newest bar across two independent market-data sources.
+
+    A single-source system cannot tell a stale or wrong bar from a real one. This
+    returns a `data_quality` descriptor that the agent (and the self-correction pass)
+    can read before drawing conclusions from the data.
+
+    Never raises and never blocks the caller: an unavailable source degrades to
+    checked=False with a reason rather than an error.
     """
-    if not codes:
-        return {}
+    if klt not in ("101", "102", "103"):
+        return {"checked": False, "verdict": "未校验", "reason": "仅日/周/月线做跨源校验"}
+    secid, exchange = _security(code, market)
+    if exchange not in ("sh", "sz"):
+        return {"checked": False, "verdict": "未校验", "reason": "海外标的暂不做跨源校验"}
 
-    index_secids = {
-        "000001": "1.000001", "399001": "0.399001", "399006": "0.399006",
-        "000688": "1.000688", "000300": "1.000300",
+    try:
+        primary = _fetch_em_latest(code, market, klt, 5)
+    except Exception:
+        primary = []
+    try:
+        secondary = _fetch_sina_kline(exchange + secid[2:], _SINA_SCALES[klt], 5)
+    except Exception:
+        secondary = []
+
+    if not primary:
+        return {"checked": False, "verdict": "未校验", "reason": "主源(东财)不可用，无法交叉验证"}
+    if not secondary:
+        return {"checked": False, "verdict": "未校验", "reason": "次源(新浪)不可用",
+                "sources": [{"name": "eastmoney", "last_date": primary[-1]["date"],
+                             "close": primary[-1]["close"]}]}
+
+    last_p = primary[-1]
+    sec = secondary[-1]
+    if sec["date"] != last_p["date"]:
+        return {"checked": False, "verdict": "未校验", "reason": "两源最新交易日不一致",
+                "sources": [
+                    {"name": "eastmoney", "last_date": last_p["date"], "close": last_p["close"]},
+                    {"name": "sina", "last_date": secondary[-1]["date"], "close": secondary[-1]["close"]},
+                ]}
+
+    base = last_p["close"] or 0
+    dev = round(abs(sec["close"] - base) / base * 100, 3) if base else 0.0
+    if dev <= KLINE_TOLERANCE_PCT:
+        verdict = "一致"
+    elif dev <= KLINE_TOLERANCE_PCT * 4:
+        verdict = "轻微偏差"
+    else:
+        verdict = "冲突"
+    return {
+        "checked": True,
+        "verdict": verdict,
+        "max_deviation_pct": dev,
+        "tolerance_pct": KLINE_TOLERANCE_PCT,
+        "preferred": "eastmoney" if verdict != "冲突" else "majority",
+        "sources": [
+            {"name": "eastmoney", "last_date": last_p["date"], "close": last_p["close"]},
+            {"name": "sina", "last_date": sec["date"], "close": sec["close"]},
+        ],
     }
-    results: dict[str, dict] = {}
-    seen: set[str] = set()
-    unique = [c for c in codes if not (c in seen or seen.add(c))]
-    chunks = [unique[i:i + QUOTE_POLL_CHUNK_SIZE] for i in range(0, len(unique), QUOTE_POLL_CHUNK_SIZE)]
-
-    for chunk in chunks:
-        secid_map: dict[str, str] = {}
-        for code in chunk:
-            if "." in code:
-                continue  # global codes (e.g. 100.HSI) -> per-code fallback
-            secid_map[code] = index_secids.get(code) or (
-                f"1.{code}" if code.startswith(("6", "9")) else f"0.{code}"
-            )
-        if secid_map:
-            try:
-                url = "https://push2.eastmoney.com/api/qt/ulist.np/get"
-                params = {
-                    "fltt": 2,
-                    "fields": "f2,f3,f4,f5,f6,f8,f12,f14,f15,f16,f17,f18",
-                    "secids": ",".join(secid_map.values()),
-                }
-                r = requests.get(url, params=params, headers={"Referer": "https://quote.eastmoney.com"}, timeout=10)
-                data = r.json().get("data", {}) or {}
-                for item in data.get("diff", []) or []:
-                    code = item.get("f12")
-                    if not code:
-                        continue
-                    results[code] = {
-                        "code": code,
-                        "name": str(item.get("f14", "")),
-                        "price": round(_safe_float(item.get("f2")), 2),
-                        "change_pct": round(_safe_float(item.get("f3")), 2),
-                        "change_amount": round(_safe_float(item.get("f4")), 2),
-                        "volume": int(_safe_float(item.get("f5"))),
-                        "amount": round(_safe_float(item.get("f6")), 2),
-                        "turnover": round(_safe_float(item.get("f8")), 2),
-                        "high": round(_safe_float(item.get("f15")), 2),
-                        "low": round(_safe_float(item.get("f16")), 2),
-                        "open": round(_safe_float(item.get("f17")), 2),
-                        "pre_close": round(_safe_float(item.get("f18")), 2),
-                    }
-            except Exception:
-                pass
-        # Fallback for codes missing from the batch response
-        for code in chunk:
-            if code in results:
-                continue
-            market = "sh" if code.startswith(("6", "9")) else "sz"
-            q = get_realtime_quote(code, market)
-            if q:
-                results[code] = q
-    return results
 
 
 @memo_ttl(30)
 def get_kline_data(code: str, market: str = "sz", days: int = 10000, klt: str = "101") -> list[dict]:
-    index_secids = {
-        "000001": "1.000001", "399001": "0.399001", "399006": "0.399006",
-        "000688": "1.000688", "000300": "1.000300",
-    }
-
-    def _parse_em_kline(resp, scale=1):
-        data = resp.json().get("data", {})
-        kls = data.get("klines", []) if data else []
-        result = []
-        for line in kls:
-            p = line.split(",")
-            if len(p) >= 6:
-                result.append({
-                    "date": p[0], "open": float(p[1])/scale, "close": float(p[2])/scale,
-                    "high": float(p[3])/scale, "low": float(p[4])/scale,
-                    "volume": int(float(p[5])), "amount": round(float(p[2])/scale*int(float(p[5])), 2),
-                })
-        return result[-days:] if len(result) > days else result
-
-    def _fetch_sina_kline(symbol: str, scale: str, limit: int) -> list[dict]:
-        """Fetch K-line from Sina Finance. scale: 240=daily, 1200=weekly, 7200=monthly."""
-        try:
-            url = f"https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol={symbol}&scale={scale}&ma=no&datalen={limit}"
-            r = requests.get(url, headers={"Referer": "https://finance.sina.com.cn"}, timeout=15)
-            r.raise_for_status()
-            raw = r.json()
-            if not raw or not isinstance(raw, list):
-                return []
-            result = []
-            for item in raw[-limit:]:
-                result.append({
-                    "date": item["day"],
-                    "open": float(item["open"]),
-                    "close": float(item["close"]),
-                    "high": float(item["high"]),
-                    "low": float(item["low"]),
-                    "volume": int(float(item.get("volume", 0))),
-                    "amount": round(float(item["close"]) * int(float(item.get("volume", 0))), 2),
-                })
-            return result[-days:] if len(result) > days else result
-        except Exception as e:
-            print(f"Sina kline err {symbol}: {e}")
-            return []
-
-    # Global index K-line
-    if "." in code:
-        try:
-            pm = {"101":"101","102":"102","103":"103"}
-            emk = pm.get(klt, "101")
-            url = f"https://push2his.eastmoney.com/api/qt/stock/kline/get?secid={code}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61&klt={emk}&fqt=1&end=20500101&lmt={min(days,10000)}"
-            r = requests.get(url, headers={"Referer":"https://quote.eastmoney.com"}, timeout=15)
-            return _parse_em_kline(r)
-        except Exception as e:
-            print(f"Global kline em err {code}: {e}")
-        # Sina fallback for HK/global
-        try:
-            sina_map_global = {
-                "100.HSI": "hkHSI", "100.HSCEI": "hkHSCEI",
-                "100.N225": "nikkei225",
-            }
-            sn = sina_map_global.get(code)
-            if sn:
-                scale_map = {"101": "240", "102": "1200", "103": "7200"}
-                scale = scale_map.get(klt, "240")
-                result = _fetch_sina_kline(sn, scale, days)
-                if result:
-                    return result
-        except Exception as e:
-            print(f"Global kline sina fallback err {code}: {e}")
+    secid, exchange = _security(code, market)
+    if not secid or days <= 0:
         return []
-
-    # A-share index K-line
-    if code in index_secids:
-        try:
-            secid = index_secids[code]
-            url = f"https://push2his.eastmoney.com/api/qt/stock/kline/get?secid={secid}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61&klt={klt}&fqt=1&end=20500101&lmt={min(days,10000)}"
-            r = requests.get(url, headers={"Referer":"https://quote.eastmoney.com"}, timeout=15)
-            return _parse_em_kline(r)
-        except Exception as e:
-            print(f"Index kline em err {code}: {e}")
-        # Sina fallback
-        try:
-            scale_map = {"101": "240", "102": "1200", "103": "7200"}
-            scale = scale_map.get(klt, "240")
-            sx = "sh" if code == "000001" or code == "000688" or code == "000016" or code == "000300" else "sz"
-            symbol = f"{sx}{code}"
-            result = _fetch_sina_kline(symbol, scale, days)
-            if result:
-                return result
-        except Exception as e:
-            print(f"Index kline sina fallback err {code}: {e}")
-        return []
-
-    # Regular stock
+    limit = min(days, 10000)
     try:
-        # Global index support (codes with dot like "100.HSI")
-        if "." in code:
-            secid = code
-        else:
-            secid = f"1.{code}" if code.startswith(("6","9")) else f"0.{code}"
-        params = {
-            "secid": secid,
-            "fields1": "f1,f2,f3,f4,f5,f6",
-            "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
-            "klt": klt,
-            "fqt": "1",
-            "end": "20500101",
-            "lmt": str(min(days, 10000)),
-        }
-        KLIST_API = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
-        r = requests.get(KLIST_API, params=params, timeout=15)
-        r.raise_for_status()
-        klines = r.json().get("data", {}).get("klines", [])
-        if not klines:
-            return []
-        result = []
-        for line in klines:
-            parts = line.split(",")
-            result.append({
-                "date": parts[0],
-                "open": float(parts[1]),
-                "close": float(parts[2]),
-                "high": float(parts[3]),
-                "low": float(parts[4]),
-                "volume": int(parts[5]),
-                "amount": float(parts[6]),
-            })
-        return result
-    except Exception as e:
-        print(f"Stock kline em err {code}: {e}")
-        # Sina fallback
-        try:
-            scale_map = {"101": "240", "102": "1200", "103": "7200"}
-            scale = scale_map.get(klt, "240")
-            sx = "sh" if code.startswith(("6", "9")) else "sz"
-            symbol = f"{sx}{code}"
-            result = _fetch_sina_kline(symbol, scale, days)
-            if result:
-                return result
-        except Exception as e2:
-            print(f"Stock kline sina fallback err {code}: {e2}")
-        # akshare fallback (last resort)
-        try:
-            period_map = {"1":"1","5":"5","15":"15","30":"30","60":"60","120":"120","101":"daily","102":"weekly","103":"monthly"}
-            period = period_map.get(klt, "daily")
-            df = ak.stock_zh_a_hist(symbol=code, period=period, adjust="qfq")
-            if df is None or df.empty:
-                return []
-            df = df.tail(days)
-            result = []
-            for _, r in df.iterrows():
-                result.append({
-                    "date": str(r.iloc[0])[:10],
-                    "open": float(r.iloc[1]),
-                    "close": float(r.iloc[2]),
-                    "high": float(r.iloc[3]),
-                    "low": float(r.iloc[4]),
-                    "volume": int(r.iloc[5]),
-                    "amount": float(r.iloc[6]),
-                })
-            return result
-        except Exception:
-            return []
+        bars = _fetch_em_latest(code, market, klt, limit)
+        if bars:
+            return bars
+    except (requests.RequestsError, ValueError, TypeError, AttributeError):
+        pass
 
-
-
-def get_intraday(code: str, date: str = "", klt: str = "5") -> list[dict]:
-    """Get intraday 5-min bars for a specific date. Falls back to synthetic data from daily K-line."""
-    try:
-        # Global index support (codes with dot like "100.HSI")
-        if "." in code:
-            secid = code
-        else:
-            secid = f"1.{code}" if code.startswith(("6","9")) else f"0.{code}"
-        params = {
-            "secid": secid,
-            "fields1": "f1,f2,f3,f4,f5,f6",
-            "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
-            "klt": klt,
-            "fqt": "1",
-            "end": "20500101",
-            "lmt": "5000",
-        }
-        r = requests.get("https://push2his.eastmoney.com/api/qt/stock/kline/get", params=params, timeout=15)
-        r.raise_for_status()
-        klines = r.json().get("data", {}).get("klines", [])
-        target = date if date else (klines[-1].split(",")[0][:10] if klines else "")
-
-        # Try real 5-min data first
-        real_bars = []
-        for line in klines:
-            parts = line.split(",")
-            if parts[0][:10] == target:
-                real_bars.append({
-                    "time": parts[0],
-                    "price": float(parts[2]),
-                    "volume": int(parts[5]),
-                    "avg_price": float(parts[6]) / max(int(parts[5]), 1),
-                })
-        if real_bars:
-            return real_bars
-
-        # No data for target date - find the most recent date with bars
-        if klines:
-            date_bars = {}
-            for line in klines:
-                parts = line.split(",")
-                d = parts[0][:10]
-                if d not in date_bars:
-                    date_bars[d] = []
-                date_bars[d].append({
-                    "time": parts[0],
-                    "price": float(parts[2]),
-                    "volume": int(parts[5]),
-                    "avg_price": float(parts[6]) / max(int(parts[5]), 1),
-                })
-            if date_bars:
-                latest_date = max(date_bars.keys())
-                result = date_bars[latest_date]
-                for bar in result:
-                    bar["fallback_date"] = latest_date
-                return result
-
-        # Fallback: synthetic data from daily K-line
-        try:
-            daily = get_kline_data(code, "sz", 10000)
-            for d in daily:
-                if d["date"] == target:
-                    # Interpolate O->H->L->C into 48 points (matching 5-min)
-                    synthetic = []
-                    times = [
-                        ("09:35", d["open"]),
-                        ("10:00", d["open"] + (d["high"] - d["open"]) * 0.6),
-                        ("10:30", d["high"]),
-                        ("11:00", d["high"] - (d["high"] - d["open"]) * 0.3),
-                        ("11:30", d["open"] + (d["close"] - d["open"]) * 0.4),
-                        ("13:05", d["open"] + (d["close"] - d["open"]) * 0.3),
-                        ("14:00", d["low"]),
-                        ("14:30", d["low"] + (d["close"] - d["low"]) * 0.4),
-                        ("15:00", d["close"]),
-                    ]
-                    for t, p in times:
-                        synthetic.append({
-                            "time": f"{target} {t}",
-                            "price": round(p, 2),
-                            "volume": d["volume"] // len(times),
-                            "avg_price": round(p, 2),
-                        })
-                    return synthetic
-        except Exception:
-            pass
+    # Never label daily prices as minute, quarterly or yearly bars.
+    if klt not in _SINA_SCALES:
         return []
+    if exchange not in ("sh", "sz"):
+        symbol = {"100.HSI": "hkHSI", "100.HSCEI": "hkHSCEI", "100.N225": "nikkei225"}.get(secid)
+        return _fetch_sina_kline(symbol, _SINA_SCALES[klt], limit) if symbol else []
+    digits = secid[2:]
+    if klt in _PERIODS:
+        bars = _fetch_tencent_kline(exchange + digits, _PERIODS[klt], limit)
+        if bars:
+            return bars
+    bars = _fetch_sina_kline(exchange + digits, _SINA_SCALES[klt], limit)
+    if bars:
+        return bars
+
+    # The akshare fallback accepts only A-share stock codes, not exchange-qualified indices.
+    period = {"101": "daily", "102": "weekly", "103": "monthly"}.get(klt)
+    is_equity = (exchange == "sh" and digits.startswith("6")) or (
+        exchange == "sz" and digits.startswith(("00", "30")))
+    if not period or not is_equity:
+        return []
+    try:
+        df = ak.stock_zh_a_hist(symbol=digits, period=period, adjust="qfq")
+        return [_bar(row["日期"], row["开盘"], row["收盘"], row["最高"], row["最低"],
+                     row["成交量"], row["成交额"], "东方财富（AKShare）") for _, row in df.tail(limit).iterrows()]
     except Exception:
         return []
+
+
+def get_intraday(code: str, date: str = "", klt: str = "5", market: str = "sz") -> list[dict]:
+    """Only return real intraday bars. A specific historical date must match exactly."""
+    if klt not in ("1", "5", "15", "30", "60", "120"):
+        return []
+    bars = get_kline_data(code, market, 5000, klt)
+    if not bars:
+        return []
+    target = date or bars[-1]["date"][:10]
+    fallback = not date and target != str(pd.Timestamp.now(tz="Asia/Shanghai").date())
+    result = []
+    for bar in bars:
+        if not bar["date"].startswith(target + " "):
+            continue
+        item = {"time": bar["date"], "price": bar["close"], "volume": bar["volume"],
+                "avg_price": bar.get("avg_price"), "source": bar.get("source")}
+        if fallback:
+            item["fallback_date"] = target
+        result.append(item)
+    return result
+
 
 @memo_ttl(10)
 def get_market_indices() -> list[dict]:
-    """Get A-share indices. Tries EastMoney batch, then individual quotes."""
-    results = []
-    try:
-        em = "https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&fields=f2,f3,f12,f14&secids=1.000001,0.399001,0.399006,1.000688,1.000300"
-        r = requests.get(em, headers={"Referer":"https://quote.eastmoney.com"}, timeout=10)
-        for it in r.json().get("data",{}).get("diff",[]):
-            results.append({"name":it["f14"], "code":it["f12"].split(".")[-1],
-                           "price":round(float(it["f2"])/100,2), "change_pct":float(it["f3"])})
-    except Exception:
-        pass
-    # Fill missing via individual quotes
-    all_idx = [("000001","sh"),("399001","sz"),("399006","sz"),("000688","sh"),("000300","sh")]
-    have = {r["code"] for r in results}
-    for cd, mk in all_idx:
-        if cd not in have:
-            try:
-                q = get_realtime_quote(cd, mk)
-                if q: results.append({"name":q["name"],"code":cd,"price":q["price"],"change_pct":q["change_pct"]})
-            except Exception:
-                pass
-    return results
+    quotes = get_batch_quotes(list(_CN_INDICES))
+    return [{**q, "code": secid[2:]} for secid, q in quotes.items()]
 
 # ── News ──────────────────────────────────────────────
+@memo_ttl(300)
+def get_stock_news(code: str, market: str) -> list[dict]:
+    # 用对应的公司名检索，避免六位代码命中其他交易所的同码标的。
+    quote = get_realtime_quote(code, market)
+    name = (quote or {}).get("name")
+    if not name:
+        return []
+    try:
+        frame = ak.stock_news_em(symbol=name)
+    except Exception as exc:
+        raise RuntimeError("个股新闻源暂时不可用") from exc
+    if frame is None or frame.empty:
+        return []
+    items = []
+    for row in frame.fillna("").to_dict("records"):
+        title = str(row.get("新闻标题", "")).strip()
+        url = str(row.get("新闻链接", ""))
+        if not title or not url.startswith(("https://", "http://")):
+            continue
+        if name not in title and name not in str(row.get("新闻内容", "")):
+            continue
+        items.append({"title": title, "url": url, "source": row.get("文章来源") or "东方财富",
+                      "published_at": _quote_time(str(row.get("发布时间", "")))})
+    return sorted(items, key=lambda i: i["published_at"] or "", reverse=True)
+
+
 @memo_ttl(120)
 def get_news(page: int = 1, limit: int = 20) -> dict:
     import time as _t
@@ -642,6 +574,32 @@ def _fund_rank(sym: str):
     return df
 
 
+def _fund_card(r) -> dict:
+    """Map one fund-rank DataFrame row to a recommendation payload entry.
+
+    Single source of truth for every picker below so the field lists cannot drift.
+    Each numeric field is NaN-guarded: a bare NaN would be serialised as the invalid
+    JSON literal ``NaN`` and make the browser's JSON.parse throw for the whole page.
+    """
+    def num(col):
+        v = r.get(col)
+        return float(v) if pd.notna(v) else None
+
+    fee = r.get("手续费")
+    return {
+        "code": str(r["基金代码"]),
+        "name": str(r["基金简称"]),
+        "nav": num("单位净值"),
+        "daily_return": num("日增长率"),
+        "return_1m": num("近1月"),
+        "return_3m": num("近3月"),
+        "return_6m": num("近6月"),
+        "return_ytd": num("今年来"),
+        "return_1y": num("近1年"),
+        "fee": str(fee).strip() if pd.notna(fee) else None,
+    }
+
+
 @memo_ttl(300)
 def get_fund_recommendations() -> dict:
     import time as _t, random as _rd
@@ -653,12 +611,7 @@ def get_fund_recommendations() -> dict:
             df = df.dropna(subset=[sc]).sort_values(sc, ascending=False)
             pool = df.head(30)
             sel = pool.sample(n=min(cnt, len(pool)), random_state=int(now) % 10000)
-            return [{"code": str(r["基金代码"]), "name": str(r["基金简称"]),
-                     "nav": float(r["单位净值"]) if pd.notna(r["单位净值"]) else None,
-                     "daily_return": float(r["日增长率"]) if pd.notna(r["日增长率"]) else None,
-                     "return_1m": float(r["近1月"]) if pd.notna(r["近1月"]) else None,
-                     "return_1y": float(r["近1年"]) if pd.notna(r["近1年"]) else None}
-                    for _, r in sel.iterrows()]
+            return [_fund_card(r) for _, r in sel.iterrows()]
         except Exception as e:
             print(f"pick({sym}) err: {e}"); return []
 
@@ -669,12 +622,7 @@ def get_fund_recommendations() -> dict:
             go = df[m].dropna(subset=["近1年"]).sort_values("近1年", ascending=False)
             pool = go.head(min(30, len(go)))
             sel = pool.sample(n=min(cnt, len(pool)), random_state=int(now) % 10000 + 1)
-            return [{"code": str(r["基金代码"]), "name": str(r["基金简称"]),
-                     "nav": float(r["单位净值"]) if pd.notna(r["单位净值"]) else None,
-                     "daily_return": float(r["日增长率"]) if pd.notna(r["日增长率"]) else None,
-                     "return_1m": float(r["近1月"]) if pd.notna(r["近1月"]) else None,
-                     "return_1y": float(r["近1年"]) if pd.notna(r["近1年"]) else None}
-                    for _, r in sel.iterrows()]
+            return [_fund_card(r) for _, r in sel.iterrows()]
         except Exception as e:
             print(f"gold_oil err: {e}"); return []
 
@@ -716,91 +664,21 @@ def get_fund_holdings(code: str) -> dict:
         return {"stocks":[],"industries":[],"quarter":""}
 
 # ── Global Indices ─────────────────────────────────────
-_gi_cache: list = []
-_gi_cache_ts: float = 0
-
+@memo_ttl(30)
 def get_global_indices() -> list[dict]:
-    global _gi_cache, _gi_cache_ts
-    import time as _t
-    now = _t.time()
-    if _gi_cache and (now - _gi_cache_ts) < 300:
-        return _gi_cache
     groups = [
-        ("中国", [("上证指数","1.000001","sh"),("深证成指","0.399001","sz"),
-                  ("创业板指","0.399006","sz"),("科创50","1.000688","sh"),("沪深300","1.000300","sh")]),
-        ("港股", [("恒生指数","100.HSI","hk"),("国企指数","100.HSCEI","hk")]),
-        ("美股", [("道琼斯","100.DJIA","us"),("纳斯达克","100.NDX","us"),("标普500","100.SPX","us")]),
-        ("日本", [("日经225","100.N225","jp")]),
-        ("韩国", [("韩国KOSPI","100.KS11","kr")]),
-        ("欧洲", [("英国富时100","100.FTSE","uk"),("德国DAX30","100.GDAXI","de")]),
-        ("台湾", [("台湾加权","100.TWII","tw")]),
+        ("中国", _CN_INDICES),
+        ("港股", ("100.HSI", "100.HSCEI")),
+        ("美股", ("100.DJIA", "100.NDX", "100.SPX")),
+        ("日本", ("100.N225",)),
+        ("韩国", ("100.KS11",)),
+        ("欧洲", ("100.FTSE", "100.GDAXI")),
+        ("台湾", ("100.TWII",)),
     ]
-    sina_data = {}
-    try:
-        ac = "s_sh000001,s_sz399001,s_sz399006,s_sh000688,s_sh000300"
-        r = requests.get(f"https://hq.sinajs.cn/list={ac}", headers={"Referer":"https://finance.sina.com.cn"}, timeout=10)
-        for ln in r.text.strip().split("\n"):
-            if '=""' in ln: continue
-            parts = ln.split('"')
-            if len(parts)>=2:
-                fld = parts[1].split(",")
-                if len(fld)>=4:
-                    sina_data[fld[0]] = {"price":float(fld[1]), "change_pct":float(fld[3])}
-    except Exception as e:
-        print(f"Global sina err: {e}")
-    em_map = {}
-    try:
-        es = "100.HSI,100.HSCEI,100.DJIA,100.NDX,100.SPX,100.N225,100.KS11,100.FTSE,100.GDAXI,100.TWII"
-        r = requests.get(f"https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&fields=f2,f3,f12,f14&secids={es}",
-                        headers={"Referer":"https://quote.eastmoney.com"}, timeout=10)
-        for it in r.json().get("data",{}).get("diff",[]):
-            em_map["100." + it.get("f12","")] = {"price":it["f2"], "change_pct":it["f3"]}
-    except Exception as e:
-        print(f"Global em err: {e}")
-    # Fallback: always run if EastMoney returned no data (empty or failed)
-    if not em_map:
-        # Also try znb_ prefix for Korea/Taiwan (Sina global index codes)
-        try:
-            r_znb = requests.get("https://hq.sinajs.cn/list=znb_KOSPI,znb_TWJQ",
-                                headers={"Referer":"https://finance.sina.com.cn"}, timeout=10)
-            for ln in r_znb.text.strip().split("\n"):
-                if '=""' in ln: continue
-                parts = ln.split('"')
-                if len(parts)>=2:
-                    fld = parts[1].split(",")
-                    if len(fld)>=4:
-                        znb_code = ln.split("=")[0].replace("var hq_str_","").strip()
-                        if znb_code == "znb_KOSPI":
-                            em_map["100.KS11"] = {"price": float(fld[1]), "change_pct": float(fld[3])}
-                        elif znb_code == "znb_TWJQ":
-                            em_map["100.TWII"] = {"price": float(fld[1]), "change_pct": float(fld[3])}
-        except Exception as e:
-            print(f"Global znb fallback err: {e}")
-        for code, mkt in [("100.HSI","hk"),("100.HSCEI","hk"),("100.DJIA","us"),
-                          ("100.NDX","us"),("100.SPX","us"),("100.N225","jp"),
-                          ("100.FTSE","uk"),("100.GDAXI","de")]:
-            try:
-                q = get_realtime_quote(code, mkt)
-                if q:
-                    em_map[code] = {"price": q["price"], "change_pct": q["change_pct"]}
-            except Exception:
-                pass
-    result = []
-    for country, indices in groups:
-        items = []
-        for name, secid, market in indices:
-            info = sina_data.get(name) if market in ("sh","sz") else em_map.get(secid)
-            if info and info.get("price") is not None:
-                items.append({"name":name,"code":secid,"market":market,
-                             "price":round(info["price"],2) if market in ("sh","sz") else round(float(info["price"]),2),
-                             "change_pct":round(info["change_pct"],2)})
+    quotes = get_batch_quotes([secid for _, codes in groups for secid in codes])
+    results = []
+    for country, codes in groups:
+        items = [quotes[secid] for secid in codes if secid in quotes]
         if items:
-            result.append({"country":country,"indices":items})
-    # Only update cache if we got at least 3 country groups (China + some global)
-    if len(result) >= 3:
-        _gi_cache = result
-        _gi_cache_ts = now
-    elif not _gi_cache:
-        # Don't cache incomplete results; return what we have but don't persist
-        pass
-    return result if len(result) >= 2 else (_gi_cache or result)
+            results.append({"country": country, "indices": items})
+    return results

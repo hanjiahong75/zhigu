@@ -474,7 +474,7 @@ body {
   to { opacity: 1; }
 }
 
-@media (max-width: 767.98px), (max-height: 520px) and (pointer: coarse) {
+@media (max-width: 767.98px) and (pointer: coarse), (max-height: 520px) and (pointer: coarse) {
   /* Drawers slide instead of morphing (the clip morph stays desktop-only) and use an
      opaque surface — translucent glass lets the chat text bleed through when overlaying */
   .thread-sidebar,
@@ -515,4 +515,50 @@ body {
     transform: scale(0.5);
     pointer-events: none;
   }
+}
+
+/* ---------- Themed scrollbars ---------- */
+/* Without this the UA paints an unthemed white scrollbar on dark surfaces. */
+html {
+  color-scheme: light;
+}
+html[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+/* Firefox */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(0, 0, 0, 0.25) transparent;
+}
+html[data-theme="dark"] * {
+  scrollbar-color: rgba(255, 255, 255, 0.28) transparent;
+}
+
+/* WebKit / Blink */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.22);
+  border: 2px solid transparent;
+  border-radius: 6px;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 0, 0, 0.38);
+  background-clip: content-box;
+}
+html[data-theme="dark"] ::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.26);
+  background-clip: content-box;
+}
+html[data-theme="dark"] ::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.44);
+  background-clip: content-box;
 }

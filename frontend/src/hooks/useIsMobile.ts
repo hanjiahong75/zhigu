@@ -1,11 +1,9 @@
 import { useEffect, useState } from "react";
 
-/* 手机断点：宽 < 768px；另外把"触摸设备 + 矮视口"（手机横屏）也算作手机布局。
-   桌面端（宽 >=768px 且鼠标指针）的布局与行为完全不受影响。 */
+// 桌面分屏和内嵌浏览器也可能很窄，只有以触摸为主的窄屏、横屏才用手机布局。
 export const MOBILE_QUERY =
-  "(max-width: 767.98px), (max-height: 520px) and (pointer: coarse)";
+  "(max-width: 767.98px) and (pointer: coarse), (max-height: 520px) and (pointer: coarse)";
 
-/** True below the 768px breakpoint — phone layout (bottom tab bar + overlay drawers). */
 export function useIsMobile(): boolean {
   const [isMobile, setIsMobile] = useState(() => window.matchMedia(MOBILE_QUERY).matches);
 

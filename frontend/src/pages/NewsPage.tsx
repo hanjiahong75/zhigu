@@ -98,7 +98,7 @@ export default function NewsPage() {
         position: "sticky", top: 0, zIndex: 10,
         background: "var(--bg-primary)",
       }}>
-        <Text strong style={{ fontSize: 14, color: "var(--text-primary)" }}>财经新闻</Text>
+        <Text strong style={{ fontSize: 14, color: "var(--text-primary)" }}>最新动态</Text>
         <ReloadOutlined
           spin={refreshing}
           style={{ fontSize: 16, color: "var(--text-secondary)", cursor: "pointer" }}

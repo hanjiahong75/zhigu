@@ -44,7 +44,7 @@ interface Props {
 export default function ThreadSidebar({ collapsed, onToggle }: Props) {
   const {
     threads, threadId, contextMenu, setContextMenu, renameModal, setRenameModal,
-    loadThread, newThread, handleContextMenu, handlePin, handleRename,
+    loadThread, newThread, setInput, loading, handleContextMenu, handlePin, handleRename,
     confirmRename, handleDelete, contextMenuRef,
   } = useChat();
   const panelRef = useRef<HTMLDivElement | null>(null);
@@ -105,7 +105,7 @@ export default function ThreadSidebar({ collapsed, onToggle }: Props) {
   const renderThread = (t: Thread) => (
     <div
       key={t.id}
-      onClick={() => { loadThread(t.id); navigate("/home"); }}
+      onClick={() => { if (loading) return; loadThread(t.id); navigate("/home"); if (!isMobile) onToggle(); }}
       onContextMenu={(e) => handleContextMenu(e, t.id)}
       className="thread-item"
       style={{
@@ -174,7 +174,11 @@ export default function ThreadSidebar({ collapsed, onToggle }: Props) {
         </div>
 
         <div style={{ padding: "8px", borderBottom: "1px solid var(--border-color)" }}>
-          <Button type="primary" size="small" block icon={<PlusOutlined />} onClick={newThread}>
+          <Button type="primary" size="small" block icon={<PlusOutlined />} disabled={loading} onClick={() => {
+            newThread();
+            setInput("");
+            if (!isMobile) { navigate("/home"); onToggle(); }
+          }}>
             新建对话
           </Button>
         </div>

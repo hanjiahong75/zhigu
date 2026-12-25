@@ -53,19 +53,26 @@ def _embed(text: str) -> list[float]:
     return embedding.tolist()
 
 
+def _stock_filter(user_id: int, stock_code: str) -> dict:
+    return {"$and": [{"user_id": user_id}, {"stock_code": stock_code}]}
+
+
 def store_memory(
     stock_code: str,
     stock_name: str,
     user_message: str,
     analysis_content: str,
     memory_id: Optional[str] = None,
+    *, user_id: int,
 ) -> str:
     """Store an analysis as a vector memory in ChromaDB.
 
     Returns the memory ID.
     """
+    if user_id is None:
+        raise ValueError("保存分析记忆需要登录")
     collection = _get_collection()
-    mid = memory_id or str(uuid.uuid4())
+    mid = f"{user_id}:{memory_id or uuid.uuid4()}"
 
     # Combine user message + key analysis points for embedding
     doc_text = f"[{stock_name} {stock_code}] 用户提问: {user_message}\n分析要点: {analysis_content[:800]}"
@@ -75,6 +82,7 @@ def store_memory(
         ids=[mid],
         embeddings=[embedding],
         metadatas=[{
+            "user_id": user_id,
             "stock_code": stock_code,
             "stock_name": stock_name,
             "user_message": user_message[:200],
@@ -89,11 +97,14 @@ def retrieve_memories(
     stock_code: str,
     query: str,
     n_results: int = 5,
+    *, user_id: int,
 ) -> list[dict]:
     """Semantic search for relevant past analysis memories.
 
     Searches within the same stock_code scope, then falls back to cross-stock.
     """
+    if user_id is None:
+        return []
     collection = _get_collection()
     query_embedding = _embed(query)
 
@@ -102,7 +113,7 @@ def retrieve_memories(
         results = collection.query(
             query_embeddings=[query_embedding],
             n_results=n_results * 2,
-            where={"stock_code": stock_code},
+            where=_stock_filter(user_id, stock_code),
             include=["metadatas", "documents", "distances"],
         )
     except Exception:
@@ -129,6 +140,7 @@ def retrieve_memories(
             cross_results = collection.query(
                 query_embeddings=[query_embedding],
                 n_results=max(1, n_results - len(memories)),
+                where={"$and": [{"user_id": user_id}, {"stock_code": {"$ne": stock_code}}]},
                 include=["metadatas", "documents", "distances"],
             )
             if cross_results["ids"] and cross_results["ids"][0]:
@@ -155,10 +167,11 @@ def build_memory_context(
     stock_code: str,
     user_message: str,
     n_results: int = 5,
+    *, user_id: int,
 ) -> str:
     """Build a context string from relevant past memories for prompt injection."""
     query = f"分析股票 {stock_code} {user_message}"
-    memories = retrieve_memories(stock_code, query, n_results)
+    memories = retrieve_memories(stock_code, query, n_results, user_id=user_id)
 
     if not memories:
         return ""
@@ -174,11 +187,13 @@ def build_memory_context(
     return "\n".join(lines)
 
 
-def delete_stock_memories(stock_code: str) -> int:
+def delete_stock_memories(stock_code: str, *, user_id: int) -> int:
     """Delete all memories for a stock. Returns count of deleted items."""
+    if user_id is None:
+        return 0
     collection = _get_collection()
     try:
-        results = collection.get(where={"stock_code": stock_code})
+        results = collection.get(where=_stock_filter(user_id, stock_code), include=[])
         if results["ids"]:
             collection.delete(ids=results["ids"])
             return len(results["ids"])
@@ -187,14 +202,14 @@ def delete_stock_memories(stock_code: str) -> int:
     return 0
 
 
-def get_memory_count(stock_code: Optional[str] = None) -> int:
+def get_memory_count(stock_code: Optional[str] = None, *, user_id: int) -> int:
     """Count memories, optionally filtered by stock_code."""
+    if user_id is None:
+        return 0
     collection = _get_collection()
     try:
-        if stock_code:
-            results = collection.get(where={"stock_code": stock_code})
-        else:
-            results = collection.get()
+        where = _stock_filter(user_id, stock_code) if stock_code else {"user_id": user_id}
+        results = collection.get(where=where, include=[])
         return len(results["ids"]) if results["ids"] else 0
     except Exception:
         return 0

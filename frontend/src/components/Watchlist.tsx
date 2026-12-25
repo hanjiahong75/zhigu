@@ -29,9 +29,9 @@ export default function Watchlist({ onSelect, refreshTrigger, quotes, alerts }: 
     load();
   }, [refreshTrigger]);
 
-  const handleRemove = async (code: string) => {
+  const handleRemove = async (code: string, market: string) => {
     try {
-      await removeFromWatchlist(code);
+      await removeFromWatchlist(code, market);
       message.success("已移除");
       load();
     } catch {
@@ -39,8 +39,8 @@ export default function Watchlist({ onSelect, refreshTrigger, quotes, alerts }: 
     }
   };
 
-  const getQuote = (code: string): StockQuote | undefined => {
-    return quotes?.find((q) => q.code === code);
+  const getQuote = (code: string, market: string): StockQuote | undefined => {
+    return quotes?.find((q) => q.code === code && q.market === market);
   };
 
   const isAlerting = (code: string): boolean => {
@@ -76,7 +76,7 @@ export default function Watchlist({ onSelect, refreshTrigger, quotes, alerts }: 
           size="small"
           dataSource={items}
           renderItem={(item) => {
-            const q = getQuote(item.code);
+            const q = getQuote(item.code, item.market);
             const alert = isAlerting(item.code);
             return (
               <List.Item className="watchlist-item chat-bubble-assistant"
@@ -99,7 +99,7 @@ export default function Watchlist({ onSelect, refreshTrigger, quotes, alerts }: 
                     title="确定移除此自选？"
                     onConfirm={(e) => {
                       e?.stopPropagation();
-                      handleRemove(item.code);
+                      handleRemove(item.code, item.market);
                     }}
                     onCancel={(e) => e?.stopPropagation()}
                   >

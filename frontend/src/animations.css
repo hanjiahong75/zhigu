@@ -1,4 +1,4 @@
-﻿/* ── Theme CSS variables ── */
+/* ── Theme CSS variables ── */
 :root, [data-theme="light"] {
   --bg-primary: #f5f5f5;
   --bg-secondary: #ffffff;
@@ -279,3 +279,169 @@
 .apple-stagger > *:nth-child(8) { animation-delay: 0.56s; }
 .apple-stagger > *:nth-child(9) { animation-delay: 0.64s; }
 .apple-stagger > *:nth-child(10) { animation-delay: 0.72s; }
+
+/* ── Fund leaderboard (FundPage) ── */
+/* Category tabs stay visible while the list scrolls. */
+.fund-tabs-bar {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  padding: 2px 0 10px;
+  background: var(--bg-primary);
+}
+
+.fund-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 0 2px 10px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.fund-summary b {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.fund-summary-sep {
+  color: var(--text-muted);
+  margin: 0 6px;
+}
+
+.fund-table {
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--bg-secondary);
+}
+
+/* Header and rows share one computed grid template (passed inline from the column spec),
+   so the two can never drift apart. */
+.fund-rank-head,
+.fund-rank-row {
+  display: grid;
+  align-items: center;
+  gap: 4px;
+  padding: 0 12px;
+}
+
+.fund-rank-head {
+  height: 36px;
+  background: var(--bg-sidebar);
+  border-bottom: 1px solid var(--border-color);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.fund-rank-head .fund-cell.sortable {
+  cursor: pointer;
+  user-select: none;
+  transition: color 0.15s ease;
+}
+.fund-rank-head .fund-cell.sortable:hover {
+  color: var(--text-primary);
+}
+.fund-rank-head .fund-cell.is-active {
+  color: #1677ff;
+  font-weight: 600;
+}
+.sort-arrow {
+  margin-left: 3px;
+  font-size: 9px;
+  opacity: 0.7;
+}
+
+.fund-rank-row {
+  height: 48px;
+  font-size: 12px;
+  color: var(--text-primary);
+  cursor: pointer;
+  border-bottom: 1px solid var(--border-color);
+  transition: background 0.15s ease;
+}
+.fund-rank-row:last-child {
+  border-bottom: none;
+}
+.fund-rank-row:hover {
+  background: var(--thread-hover-bg);
+}
+
+.fund-cell {
+  min-width: 0; /* lets the name column ellipsis instead of overflowing the track */
+  overflow: hidden;
+}
+.fund-cell.is-right {
+  text-align: right;
+}
+.fund-cell.num {
+  font-variant-numeric: tabular-nums;
+}
+
+.fund-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fund-code {
+  font-size: 10px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rank-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  background: var(--bg-primary);
+}
+.rank-badge.is-top {
+  color: #fff;
+  background: linear-gradient(135deg, #1677ff, #4ea1f3);
+  box-shadow: 0 2px 6px rgba(22, 119, 255, 0.35);
+}
+
+/* Magnitude heat chip behind each return value (rgba overlay, so it composites
+   correctly on both the light and the dark row background). */
+.heat {
+  display: inline-block;
+  min-width: 56px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  text-align: right;
+  font-weight: 600;
+}
+
+/* ── Fund search results: same visual language as the leaderboard ── */
+.fund-search-list {
+  padding: 4px 0;
+}
+.fund-search-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border-color);
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+.fund-search-row:hover {
+  background: var(--thread-hover-bg);
+}
+.fund-search-icon {
+  color: var(--text-muted);
+  font-size: 15px;
+}
+.fund-search-main {
+  flex: 1;
+  min-width: 0;
+}

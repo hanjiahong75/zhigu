@@ -42,6 +42,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setLoading(false);
   }, []);
 
+  useEffect(() => {
+    const syncAccount = (event: StorageEvent) => {
+      if (event.key !== "zhigu_auth" && event.key !== null) return;
+      const saved = localStorage.getItem("zhigu_auth");
+      const session = saved ? JSON.parse(saved) : null;
+      if (session?.token !== token) {
+        setToken(session?.token ?? null);
+        setUser(session?.user ?? null);
+      }
+    };
+    window.addEventListener("storage", syncAccount);
+    return () => window.removeEventListener("storage", syncAccount);
+  }, [token]);
+
   const login = (t: string, u: User) => {
     setToken(t);
     setUser(u);
@@ -87,7 +101,7 @@ export async function apiAuth(path: string, options: RequestInit = {}) {
   const saved = localStorage.getItem("zhigu_auth");
   const token = saved ? JSON.parse(saved).token : null;
   const headers: Record<string, string> = {
-    "Content-Type": "application/json",
+    ...(options.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
     ...(options.headers as Record<string, string> || {}),
   };
   if (token) headers["Authorization"] = `Bearer ${token}`;

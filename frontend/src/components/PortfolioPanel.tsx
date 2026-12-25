@@ -1,336 +1,204 @@
-﻿import { useState, useEffect, useRef } from "react";
-import { Button, Spin, App, Typography, Card, Popconfirm } from "antd";
+import { useEffect, useState } from "react";
+import { useNavigate } from "react-router-dom";
+import { App, Button, Dropdown, Result, Segmented, Skeleton, Tooltip } from "antd";
 import {
-  CameraOutlined, DeleteOutlined, LoadingOutlined,
-  ArrowUpOutlined, ArrowDownOutlined,
+  CameraOutlined, DeleteOutlined, EditOutlined, EllipsisOutlined, EyeInvisibleOutlined, EyeOutlined,
+  InfoCircleOutlined, PlusOutlined, ReloadOutlined, RightOutlined, RobotOutlined,
 } from "@ant-design/icons";
-import {
-  getPortfolio, uploadPortfolioImage, updatePortfolioItems, deletePortfolio,
-} from "../api/client";
+import { getPortfolio, removePortfolioItem, deletePortfolio } from "../api/client";
+import { useAuth } from "../api/auth";
+import { useChat } from "../api/ChatContext";
 import type { Portfolio, PortfolioItem } from "../types";
+import HoldingEditor, { kinds, type EditorMode } from "./HoldingEditor";
+import "./holdings.css";
 
-const { Text } = Typography;
+type Kind = PortfolioItem["asset_type"];
+const categories = Object.keys(kinds) as Kind[];
+const money = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const unitPrice = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+const quoteTime = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 
-function formatMoney(v: number | undefined | null): string {
-  if (v == null || isNaN(v)) return "-";
-  const abs = Math.abs(v);
-  if (abs >= 10000) return (v / 10000).toFixed(2) + "万";
-  return v.toFixed(2);
-}
-
-function computeReturnRate(holdingReturn: number, costAmount: number): number | null {
-  if (!costAmount || costAmount === 0) return null;
-  return (holdingReturn / costAmount) * 100;
+function Allocation({ data, hidden }: { data: Portfolio; hidden: boolean }) {
+  const parts = categories.map(type => {
+    const rows = data.items.filter(i => i.asset_type === type);
+    const value = rows.reduce((sum, row) => sum + row.value, 0);
+    return { type, count: rows.length, percent: data.total_value ? value / data.total_value * 100 : 0 };
+  }).filter(p => p.count);
+  return <div className="holding-allocation" aria-label="资产分布">
+    <div className="holding-ring">
+      <svg viewBox="0 0 120 120" aria-hidden="true">
+        <circle cx="60" cy="60" r="52" fill="none" stroke="var(--border-color)" strokeWidth="11" />
+        {!hidden && parts.map(({ type, percent }, index) => {
+          const offset = parts.slice(0, index).reduce((n, part) => n + part.percent, 0);
+          const arc = parts.length === 1 ? percent : percent - Math.min(percent / 4, 0.8);
+          return <circle key={type} className={type} cx="60" cy="60" r="52" fill="none"
+            pathLength="100" stroke="var(--holding-color)" strokeWidth="11" strokeDasharray={arc + " 100"}
+            strokeDashoffset={-offset} transform="rotate(-90 60 60)" />;
+        })}
+      </svg>
+      <span><strong>{data.items.length}</strong>项持仓</span>
+    </div>
+    <div className="holding-legend">
+      <b>资产分布</b>
+      {parts.map(p => <div key={p.type} className={p.type}>
+        <i />{kinds[p.type]}<strong>{hidden ? "•••" : p.percent.toFixed(1) + "%"}</strong>
+      </div>)}
+    </div>
+  </div>;
 }
 
 export default function PortfolioPanel() {
-  const { message } = App.useApp();
-  const [portfolio, setPortfolio] = useState<Portfolio | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [ocrLoading, setOcrLoading] = useState(false);
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const { message, modal } = App.useApp();
+  const { user } = useAuth();
+  const { setInput } = useChat();
+  const navigate = useNavigate();
+  const privacyKey = "zhigu_holdings_hidden:" + user?.id;
+  const [hidden, setHidden] = useState(() => localStorage.getItem(privacyKey) === "1");
+  const [data, setData] = useState<Portfolio>();
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [editor, setEditor] = useState<EditorMode>();
+  const [filter, setFilter] = useState<Kind | "all">("all");
 
-  useEffect(() => { loadPortfolio(); }, []);
-
-  const loadPortfolio = async () => {
-    setLoading(true);
+  async function load() {
+    setBusy(true);
+    setFailed(false);
     try {
-      const data = await getPortfolio();
-      if (data.items) {
-        data.items = data.items.filter((item: PortfolioItem) => item.asset_type === "fund");
-      }
-      setPortfolio(data);
-    } catch { message.error("加载持仓失败"); }
-    setLoading(false);
-  };
+      const result = await getPortfolio();
+      setData(result);
+      setFilter(old => result.items.some(i => i.asset_type === old) ? old : "all");
+    } catch {
+      setFailed(true);
+    } finally { setBusy(false); }
+  }
+  useEffect(() => { load(); }, []);
 
-  const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setOcrLoading(true);
-    try {
-      const result = await uploadPortfolioImage(file);
-      if (result.items && result.items.length > 0) {
-        const fundItems = result.items.filter((item: any) => item.asset_type === "fund");
-        if (fundItems.length === 0) {
-          message.warning("未识别到基金持仓，请确认图片中包含基金信息");
-          return;
-        }
-        await updatePortfolioItems(fundItems);
-        message.success(`成功导入 ${fundItems.length} 只基金`);
-        loadPortfolio();
-      } else {
-        message.warning("未识别到持仓信息，请尝试更清晰的截图");
-      }
-    } catch (err: any) {
-      message.error("识别失败：" + (err.message || "请重试"));
-    } finally {
-      setOcrLoading(false);
-      if (fileInputRef.current) fileInputRef.current.value = "";
-    }
-  };
+  function confirmRemove(item?: PortfolioItem) {
+    modal.confirm({
+      title: item ? "移除「" + item.stock_name + "」？" : "清空全部持仓？",
+      content: item ? "只移除这一笔持仓。" : "所有类别的持仓都会被删除，无法撤销。",
+      okText: item ? "移除" : "全部清空", okButtonProps: { danger: true },
+      onOk: async () => {
+        try {
+          if (item) await removePortfolioItem(item.id);
+          else await deletePortfolio();
+          message.success(item ? "已移除" : "持仓已清空");
+          await load();
+        } catch { message.error("操作失败，请刷新后重试"); }
+      },
+    });
+  }
 
-  const handleRemoveFund = async (itemId: number) => {
-    const items = portfolio?.items || [];
-    const remaining = items.filter((i) => i.id !== itemId);
-    try {
-      if (remaining.length === 0) {
-        await deletePortfolio();
-        setPortfolio(null);
-      } else {
-        await updatePortfolioItems(remaining);
-        loadPortfolio();
-      }
-      message.success("已移除");
-    } catch { message.error("操作失败"); }
-  };
+  function number(v: number | null, signed = false, pct = false) {
+    if (hidden) return "••••";
+    if (v == null) return "—";
+    return (signed && v > 0 ? "+" : "") + money.format(v) + (pct ? "%" : "");
+  }
 
-  const handleClearAll = async () => {
-    try {
-      await deletePortfolio();
-      setPortfolio(null);
-      message.success("已清空");
-    } catch { message.error("清空失败"); }
-  };
+  function tone(v: number | null) {
+    if (hidden || !v) return "";
+    return v > 0 ? "holding-gain" : "holding-loss";
+  }
 
-  const fundItems: PortfolioItem[] = portfolio?.items || [];
-  const hasFunds = fundItems.length > 0;
+  function open(item: PortfolioItem) {
+    if (!item.stock_code) return;
+    const params = new URLSearchParams({ code: item.stock_code, market: item.market, name: item.stock_name });
+    navigate((item.asset_type === "fund" ? "/funds?" : "/market?") + params);
+  }
 
-  // Compute totals
-  const totalHoldingAmount = fundItems.reduce((sum, f) => sum + (f.holding_amount || 0), 0);
-  const totalHoldingReturn = fundItems.reduce((sum, f) => sum + (f.holding_return || 0), 0);
-  const totalCostAmount = fundItems.reduce((sum, f) => sum + (f.cost_amount || 0), 0);
-  const totalReturnRate = computeReturnRate(totalHoldingReturn, totalCostAmount);
-  const totalDailyReturn = fundItems.reduce((sum, f) => sum + (f.daily_return || 0), 0);
+  if (failed) return <Result status="warning" title="暂时无法读取持仓"
+    extra={<Button onClick={load}>重新加载</Button>} />;
+  if (!data) return <Skeleton active className="holding-skeleton" />;
 
-  if (loading) return <div style={{ textAlign: "center", padding: 40 }}><Spin /></div>;
+  const items = data.items;
+  const rows = items.filter(item => filter === "all" || item.asset_type === filter);
+  const add = <Button type="primary" disabled={busy} icon={<PlusOutlined />} onClick={() => setEditor("add")}>添加持仓</Button>;
+  const upload = <Button disabled={busy} icon={<CameraOutlined />} onClick={() => setEditor("import")}>截图导入</Button>;
+  const mask = <Button type="text" shape="circle" size="small" aria-label={hidden ? "显示金额" : "隐藏金额"}
+    icon={hidden ? <EyeInvisibleOutlined /> : <EyeOutlined />} onClick={() => {
+      localStorage.setItem(privacyKey, hidden ? "0" : "1");
+      setHidden(!hidden);
+    }} />;
+  const noDaily = items.filter(i => i.daily_return == null).length;
+  const dailyTip = "股票和场内 ETF 按当前数量与今日行情相对昨收的价差估算，场外基金按录入的收益日期计算。"
+    + (noDaily ? `还有 ${noDaily} 项缺少今日数据，暂不汇总。` : "");
 
-  return (
-    <div style={{ padding: "0 12px 12px" }}>
-      {/* Action bar */}
-      <div style={{
-        display: "flex", alignItems: "center", justifyContent: "space-between",
-        padding: "8px 4px", gap: 8,
-      }}>
-        <div style={{ display: "flex", gap: 8 }}>
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="image/*"
-            style={{ display: "none" }}
-            onChange={handleFileSelect}
-          />
-          <Button
-            icon={ocrLoading ? <LoadingOutlined /> : <CameraOutlined />}
-            onClick={() => fileInputRef.current?.click()}
-            loading={ocrLoading}
-            size="middle"
-          >
-            从相册选择
-          </Button>
-        </div>
-        {hasFunds && (
-          <Popconfirm title="确定清空所有基金持仓？" onConfirm={handleClearAll} okText="确定" cancelText="取消">
-            <Button size="small" danger icon={<DeleteOutlined />}>清空</Button>
-          </Popconfirm>
-        )}
+  return <section className="holding-panel">
+    {!items.length ? <div className="holding-empty">
+      <div className="holding-art" aria-hidden="true">
+        <div className="holding-art-back" />
+        <div className="holding-art-face"><i /><i /><i /><i /><i /></div>
       </div>
-
-      {ocrLoading && (
-        <div style={{
-          textAlign: "center", padding: "24px 12px",
-          background: "var(--bg-secondary)", borderRadius: 12,
-          border: "1px solid var(--border-color)", marginBottom: 8,
-        }}>
-          <Spin size="large" />
-          <div style={{ marginTop: 12, fontSize: 13, color: "var(--text-muted)" }}>正在识别图片中的基金持仓...</div>
-          <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4 }}>使用 OCR + AI 解析，请稍候</div>
+      <h2>添加第一笔持仓</h2>
+      <p>把沪深股票、ETF 和场外基金放在一起，查看资产分布和盈亏。</p>
+      <div className="holding-actions">{add}{upload}</div>
+    </div> : <>
+      <div className="holding-summary">
+        <div className="holding-balance">
+          <div className="holding-caption">持仓总市值（元）{mask}
+            <Button type="text" size="small" shape="circle" loading={busy} aria-label="刷新行情"
+              title="刷新行情" icon={<ReloadOutlined />} onClick={load} /></div>
+          <strong className="holding-total">{number(data.total_value)}</strong>
+          <dl>
+            <div><dt>持有盈亏</dt><dd className={tone(data.total_profit)}>{number(data.total_profit, true)}</dd></div>
+            <div><dt>持有收益率</dt><dd className={tone(data.total_profit_pct)}>{number(data.total_profit_pct, true, true)}</dd></div>
+            <div><dt>今日盈亏 <Tooltip title={dailyTip}><InfoCircleOutlined tabIndex={0} aria-label={dailyTip} /></Tooltip></dt>
+              <dd className={tone(data.total_daily_return)}>{number(data.total_daily_return, true)}</dd></div>
+          </dl>
         </div>
-      )}
-
-      {/* Total summary card */}
-      {hasFunds && (
-        <Card
-          className="card-hover"
-          size="small"
-          style={{
-            marginBottom: 12, borderRadius: 12,
-            border: "1px solid var(--border-color)",
-            background: "var(--bg-secondary)",
-          }}
-        >
-          <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-            <div style={{ textAlign: "center", flex: 1, minWidth: 80 }}>
-              <Text style={{ fontSize: 11, color: "var(--text-muted)" }}>基金数</Text>
-              <div style={{ fontSize: 18, fontWeight: 700, color: "var(--text-primary)", marginTop: 2 }}>
-                {fundItems.length} 只
-              </div>
-            </div>
-            <div style={{ textAlign: "center", flex: 1, minWidth: 80 }}>
-              <Text style={{ fontSize: 11, color: "var(--text-muted)" }}>持有金额</Text>
-              <div style={{ fontSize: 18, fontWeight: 700, color: "var(--text-primary)", marginTop: 2 }}>
-                ¥{formatMoney(totalHoldingAmount)}
-              </div>
-            </div>
-            <div style={{ textAlign: "center", flex: 1, minWidth: 80 }}>
-              <Text style={{ fontSize: 11, color: "var(--text-muted)" }}>当日收益</Text>
-              <div style={{
-                fontSize: 18, fontWeight: 700, marginTop: 2,
-                color: totalDailyReturn >= 0 ? "#cf1322" : "#3f8600",
-              }}>
-                {totalDailyReturn >= 0 ? "+" : ""}¥{formatMoney(totalDailyReturn)}
-              </div>
-            </div>
-            <div style={{ textAlign: "center", flex: 1, minWidth: 80 }}>
-              <Text style={{ fontSize: 11, color: "var(--text-muted)" }}>累计收益</Text>
-              <div style={{
-                fontSize: 18, fontWeight: 700, marginTop: 2,
-                color: totalHoldingReturn >= 0 ? "#cf1322" : "#3f8600",
-              }}>
-                {totalHoldingReturn >= 0 ? "+" : ""}¥{formatMoney(totalHoldingReturn)}
-              </div>
-              {totalReturnRate != null && (
-                <div style={{
-                  fontSize: 11,
-                  color: totalReturnRate >= 0 ? "#cf1322" : "#3f8600",
-                }}>
-                  {totalReturnRate >= 0 ? "+" : ""}{totalReturnRate.toFixed(2)}%
-                </div>
-              )}
-            </div>
+        <Allocation data={data} hidden={hidden} />
+      </div>
+      <div className="holding-toolbar">
+        <Segmented value={filter} onChange={v => setFilter(v as typeof filter)} options={[
+          { label: "全部", value: "all" }, ...categories.map(value => ({ label: kinds[value], value })),
+        ]} />
+        <div className="holding-actions">
+          {upload}{add}
+          <Dropdown trigger={["click"]} menu={{ items: [
+            { key: "ask", label: "向 AI 提问", icon: <RobotOutlined /> },
+            { key: "clear", label: "清空全部持仓", danger: true, icon: <DeleteOutlined /> },
+          ], onClick: ({ key }) => {
+            if (key === "clear") confirmRemove();
+            else { setInput("请根据我的持仓，分析资产分布和需要关注的风险。"); navigate("/home"); }
+          } }}>
+            <Button type="text" shape="circle" disabled={busy} icon={<EllipsisOutlined />} aria-label="更多持仓操作" />
+          </Dropdown>
+        </div>
+      </div>
+      {!rows.length ? <p className="holding-none">暂无{kinds[filter as Kind]}持仓</p>
+        : <div className="holding-list">
+          <div className="holding-row holding-head">
+            <span>名称 / 代码</span><span>市值 / 占比</span><span>持仓成本 / 数量</span>
+            <span>现价 / 单位成本</span><span>持有盈亏 / 收益率</span><span>今日盈亏</span>
           </div>
-        </Card>
-      )}
-
-      {/* Fund cards */}
-      {hasFunds && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          {fundItems.map((fund) => {
-            const returnRate = computeReturnRate(fund.holding_return || 0, fund.cost_amount || 0);
-            const dailyReturnVal = fund.daily_return || 0;
-            const dailyReturnPct = fund.daily_return_pct || 0;
-            const isPositive = (fund.holding_return || 0) >= 0;
-            const dailyPositive = dailyReturnVal >= 0;
-
-            return (
-              <Card
-                key={fund.id}
-                className="card-hover"
-                size="small"
-                style={{
-                  borderRadius: 12, border: "1px solid var(--border-color)",
-                  background: "var(--bg-secondary)",
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "stretch", gap: 0 }}>
-                  {/* Fund name + holding amount */}
-                  <div style={{ flex: 2, minWidth: 0, paddingRight: 8, borderRight: "1px solid var(--border-color)" }}>
-                    <Text
-                      strong
-                      style={{
-                        fontSize: 14, color: "var(--text-primary)",
-                        display: "block", lineHeight: "20px",
-                        overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
-                      }}
-                    >
-                      {fund.stock_name}
-                    </Text>
-                    <Text style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                      持有 ¥{formatMoney(fund.holding_amount)}
-                    </Text>
-                    {fund.sector && (
-                      <div style={{
-                        marginTop: 4, display: "inline-block",
-                        padding: "1px 8px", borderRadius: 10,
-                        background: "var(--bg-sidebar)",
-                        fontSize: 10, color: "var(--text-secondary)",
-                      }}>
-                        {fund.sector}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Daily return */}
-                  <div style={{
-                    flex: 1.5, minWidth: 80,
-                    textAlign: "center", padding: "0 8px",
-                    borderRight: "1px solid var(--border-color)",
-                    display: "flex", flexDirection: "column", justifyContent: "center",
-                  }}>
-                    <div style={{
-                      fontSize: 16, fontWeight: 700,
-                      color: dailyPositive ? "#cf1322" : "#3f8600",
-                    }}>
-                      {dailyPositive ? "+" : ""}¥{formatMoney(dailyReturnVal)}
-                    </div>
-                    <div style={{
-                      fontSize: 11, marginTop: 2,
-                      color: dailyPositive ? "#cf1322" : "#3f8600",
-                      display: "flex", alignItems: "center", justifyContent: "center", gap: 2,
-                    }}>
-                      {dailyPositive ? <ArrowUpOutlined style={{ fontSize: 10 }} /> : <ArrowDownOutlined style={{ fontSize: 10 }} />}
-                      {dailyReturnPct >= 0 ? "+" : ""}{dailyReturnPct.toFixed(2)}%
-                    </div>
-                  </div>
-
-                  {/* Holding return */}
-                  <div style={{
-                    flex: 1.5, minWidth: 80,
-                    textAlign: "center", padding: "0 8px",
-                    display: "flex", flexDirection: "column", justifyContent: "center",
-                  }}>
-                    <div style={{
-                      fontSize: 16, fontWeight: 700,
-                      color: isPositive ? "#cf1322" : "#3f8600",
-                    }}>
-                      {isPositive ? "+" : ""}¥{formatMoney(fund.holding_return)}
-                    </div>
-                    <div style={{
-                      fontSize: 11, marginTop: 2,
-                      color: isPositive ? "#cf1322" : "#3f8600",
-                      display: "flex", alignItems: "center", justifyContent: "center", gap: 2,
-                    }}>
-                      {returnRate != null
-                        ? <>{returnRate >= 0 ? "+" : ""}{returnRate.toFixed(2)}%</>
-                        : "-"}
-                    </div>
-                  </div>
-
-                  {/* Delete */}
-                  <div style={{
-                    display: "flex", alignItems: "center", paddingLeft: 6,
-                  }}>
-                    <Button
-                      type="text"
-                      size="small"
-                      danger
-                      icon={<DeleteOutlined />}
-                      onClick={() => handleRemoveFund(fund.id)}
-                    />
-                  </div>
-                </div>
-              </Card>
-            );
+          {rows.map(item => {
+            const fund = item.asset_type === "fund";
+            const detail = item.stock_code ? (fund ? "查看基金净值" : "查看专业行情") : "未填写基金代码";
+            return <div className={"holding-row holding-line " + item.asset_type} key={item.id}>
+              <button type="button" className="holding-asset" title={detail} disabled={!item.stock_code} onClick={() => open(item)}>
+                <i>{fund ? "基" : item.asset_type === "etf" ? "ETF" : item.market === "sh" ? "沪" : "深"}</i>
+                <span><b>{item.stock_name}</b><small>{item.stock_code || "未填代码"}{item.stock_code && <RightOutlined />}</small></span>
+              </button>
+              <span><b>{number(item.value)}</b><small>{number(data.total_value ? item.value / data.total_value * 100 : null, false, true)}</small></span>
+              <span><b>{number(item.cost_amount)}</b><small>{fund ? "按金额录入" : hidden ? "••••" : item.quantity.toLocaleString("zh-CN") + (item.asset_type === "stock" ? " 股" : " 份")}</small></span>
+              <span>{fund ? "—" : hidden ? "••••" : <><b>{unitPrice.format(item.current_price)}</b>
+                <small>{unitPrice.format(item.cost_price)}</small></>}</span>
+              <span className={tone(item.profit_loss)}><b>{number(item.profit_loss, true)}</b><small>{number(item.profit_pct, true, true)}</small></span>
+              <span><b className={tone(item.daily_return)}>{number(item.daily_return, true)}</b>
+                <small title={item.source}>{item.as_of ? quoteTime.format(new Date(item.as_of)) : item.source}</small>
+              </span>
+              <div className="holding-tools">
+                <Button type="text" shape="circle" disabled={busy} aria-label={"编辑" + item.stock_name} icon={<EditOutlined />}
+                  onClick={() => hidden ? message.info("请先显示金额，再编辑持仓") : setEditor(item)} />
+                <Button type="text" shape="circle" disabled={busy} aria-label={"移除" + item.stock_name}
+                  icon={<DeleteOutlined />} onClick={() => confirmRemove(item)} />
+              </div>
+            </div>;
           })}
-        </div>
-      )}
-
-      {/* Empty state */}
-      {!hasFunds && !ocrLoading && (
-        <div style={{
-          textAlign: "center", padding: "40px 20px",
-          background: "var(--bg-secondary)", borderRadius: 12,
-          border: "1px dashed var(--border-color)",
-        }}>
-          <div style={{ fontSize: 48, marginBottom: 12 }}>📷</div>
-          <Text style={{ fontSize: 14, color: "var(--text-primary)", display: "block" }}>
-            暂无基金持仓
-          </Text>
-          <Text style={{ fontSize: 12, color: "var(--text-muted)", display: "block", marginTop: 4 }}>
-            截图你的基金持仓页面，一键导入识别
-          </Text>
-        </div>
-      )}
-    </div>
-  );
+        </div>}
+      <div className="holding-note">市值仅包含已录入的持仓。场外基金按录入金额统计，股票和 ETF 缺少最新报价时依次使用昨收价、录入价。{noDaily > 0 && "缺少今日数据时不汇总今日盈亏。"}</div>
+    </>}
+    {editor && <HoldingEditor mode={editor} items={items} cancel={() => setEditor(undefined)}
+      saved={() => { setEditor(undefined); setFilter("all"); message.success({ key: "holding", content: "持仓已保存" }); load(); }} />}
+  </section>;
 }

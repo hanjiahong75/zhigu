@@ -1,10 +1,12 @@
-﻿;
-import type { StockQuote, KlineItem } from "../types";
+;
+import type { StockQuote, KlineItem, HoldingInput, Portfolio } from "../types";
+import { apiAuth } from "./auth";
 
 const GLOBAL_MARKETS = ["kr", "jp", "us", "hk"];
 function isGlobalMarket(market: string) { return GLOBAL_MARKETS.includes(market); }
 
 const API_BASE = "/api";
+export const INDEX_CODES = new Set(["sh:000001", "sh:000300", "sh:000016", "sh:000688", "sz:399001", "sz:399006"]);
 
 /** Tiny session-level TTL cache so revisiting a module doesn't refetch. */
 const memCache = new Map<string, { ts: number; data: any }>();
@@ -16,7 +18,7 @@ async function cached<T>(key: string, ttl: number, fn: () => Promise<T>): Promis
   return data;
 }
 
-/** Watchlist subscribers — notified (and cache dropped) whenever it changes. */
+/** Watchlist subscribers — notified whenever it changes. */
 const watchlistListeners = new Set<() => void>();
 export function subscribeWatchlist(fn: () => void) {
   watchlistListeners.add(fn);
@@ -25,7 +27,6 @@ export function subscribeWatchlist(fn: () => void) {
   };
 }
 function notifyWatchlistChanged() {
-  memCache.delete("watchlist");
   watchlistListeners.forEach((fn) => fn());
 }
 
@@ -56,9 +57,9 @@ export async function getMarketIndices() {
   });
 }
 
-export async function getStockQuote(code: string, market = "sz") {
-  const base = isGlobalMarket(market) ? "/global/quote" : "/quote";
-  const resp = await fetch(`${API_BASE}${base}?code=${encodeURIComponent(code)}&market=${market}`);
+export async function getStockQuote(code: string, market = "sz", allowPreClose = false) {
+  const base = isGlobalMarket(market) && !code.startsWith("100.") ? "/global/quote" : "/quote";
+  const resp = await fetch(`${API_BASE}${base}?code=${encodeURIComponent(code)}&market=${market}${allowPreClose ? "&allow_pre_close=true" : ""}`);
   if (!resp.ok) throw new Error("Stock not found");
   return resp.json();
 }
@@ -82,15 +83,37 @@ export async function getIndicators(code: string, market = "sz", days = 300, klt
   });
 }
 
-export async function getIntraday(code: string, date: string, klt = "1") {
-  const resp = await fetch(`${API_BASE}/intraday?code=${encodeURIComponent(code)}&date=${date}&klt=${klt}`);
-  if (!resp.ok) throw new Error("No intraday data");
+export async function getIntraday(code: string, date: string, klt = "1", market = "sz") {
+  const params = new URLSearchParams({ code, date, klt, market });
+  const resp = await fetch(`${API_BASE}/intraday?${params}`);
+  if (!resp.ok) throw new Error("分时数据暂时不可用");
   return resp.json();
+}
+
+export interface Financials {
+  supported: boolean;
+  source: string;
+  periods: { date: string; revenue: number | null; net_profit: number | null; operating_cash_flow: number | null }[];
+  valuation: { pe_ttm: number | null; pb: number | null; date: string | null };
+}
+
+export interface StockNews {
+  supported: boolean;
+  news: { title: string; source: string; published_at: string | null; url: string }[];
+}
+
+export async function getStockInfo(section: "financials" | "stock-news", code: string, market: string): Promise<Financials | StockNews> {
+  const params = new URLSearchParams({ code, market });
+  return cached(section + "?" + params, 60, async () => {
+    const response = await fetch(`${API_BASE}/${section}?${params}`);
+    if (!response.ok) throw new Error("数据暂时不可用");
+    return response.json();
+  });
 }
 
 export async function getAnalysis(code: string, market = "sz", userMessage = "") {
   const params = `code=${encodeURIComponent(code)}&market=${market}&user_message=${encodeURIComponent(userMessage)}`;
-  const resp = await fetch(`${API_BASE}/analyze?${params}`);
+  const resp = await apiAuth(`/analyze?${params}`);
   if (!resp.ok) {
     const err = await resp.json();
     throw new Error(err.detail || "Analysis failed");
@@ -99,13 +122,17 @@ export async function getAnalysis(code: string, market = "sz", userMessage = "")
 }
 
 export async function getWatchlist() {
-  return cached("watchlist", 10, async () => {
-    const resp = await fetch(`${API_BASE}/watchlist`);
-    return resp.json();
-  });
+  const resp = await apiAuth("/watchlist");
+  if (!resp.ok) throw new Error("加载自选失败");
+  return resp.json();
 }
 
-export async function getWatchlistQuotes(codes: string[]) {
+export function quoteKey({ code, market }: { code: string; market: string }) {
+  return `${market}:${code}`;
+}
+
+export async function getWatchlistQuotes(items: { code: string; market: string }[]) {
+  const codes = items.map(quoteKey);
   return cached(`wq:${codes.join(",")}`, 5, async () => {
     const params = codes.map(c => `codes=${encodeURIComponent(c)}`).join("&");
     const resp = await fetch(`${API_BASE}/watchlist/quotes?${params}`);
@@ -115,34 +142,34 @@ export async function getWatchlistQuotes(codes: string[]) {
 }
 
 export async function addToWatchlist(code: string, name: string, market = "sz") {
-  const resp = await fetch(
-    `${API_BASE}/watchlist?code=${encodeURIComponent(code)}&name=${encodeURIComponent(name)}&market=${market}`,
+  const resp = await apiAuth(`/watchlist?code=${encodeURIComponent(code)}&market=${encodeURIComponent(market)}&name=${encodeURIComponent(name)}`,
     { method: "POST" }
   );
   const data = await resp.json();
+  if (!resp.ok) throw new Error(data.detail || "添加自选失败");
   notifyWatchlistChanged();
   return data;
 }
 
-export async function removeFromWatchlist(code: string) {
-  const resp = await fetch(
-    `${API_BASE}/watchlist?code=${encodeURIComponent(code)}`,
+export async function removeFromWatchlist(code: string, market: string) {
+  const resp = await apiAuth(`/watchlist?code=${encodeURIComponent(code)}&market=${encodeURIComponent(market)}`,
     { method: "DELETE" }
   );
   const data = await resp.json();
+  if (!resp.ok) throw new Error(data.detail || "移除自选失败");
   notifyWatchlistChanged();
   return data;
 }
 
 export async function getChatHistory(limit = 50) {
-  const resp = await fetch(`${API_BASE}/conversations?limit=${limit}`);
+  const resp = await apiAuth(`/conversations?limit=${limit}`);
   return resp.json();
 }
 
 // --- Chat Panel APIs ---
 
 export async function sendChatMessage(message: string, threadId = "") {
-  const resp = await fetch(`${API_BASE}/chat`, {
+  const resp = await apiAuth(`/chat`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ message, thread_id: threadId }),
@@ -155,9 +182,33 @@ export async function sendChatMessage(message: string, threadId = "") {
 }
 
 export async function getChatThreads() {
-  const resp = await fetch(`${API_BASE}/chat/threads`);
+  const resp = await apiAuth(`/chat/threads`);
   if (!resp.ok) return [];
   return resp.json();
+}
+
+export interface ReportPeriod {
+  last_date?: string;
+  source?: string;
+  latest_close?: number;
+  recent_5?: { date: string; close: number }[];
+  data_quality?: { checked: boolean; verdict: string; reason?: string };
+}
+
+export interface ReportEvidence {
+  day: ReportPeriod;
+  week: ReportPeriod;
+  month: ReportPeriod;
+  daily_indicators: { ma5?: number | null; ma20?: number | null; macd?: number | null; rsi14?: number | null };
+  financials: Financials;
+}
+
+export interface Verification {
+  checked: boolean;
+  verdict?: "pass" | "revise";
+  revised?: boolean;
+  reason?: string;
+  issues?: unknown[];
 }
 
 export interface ChatStreamStockData {
@@ -168,14 +219,54 @@ export interface ChatStreamStockData {
   kline?: KlineItem[] | null;
   indicators?: any;
   source?: string;
+  evidence?: ReportEvidence;
   signal_update?: { old_rating?: string; new_rating?: string; reason?: string; ts?: number } | null;
+}
+
+interface ResearchStock {
+  code: string;
+  name: string;
+  market: string;
+}
+
+export interface RecentResearch {
+  stocks: (ResearchStock & { viewed_at: string })[];
+  reports: (ResearchStock & { report_id: number; created_at: string })[];
+}
+
+export interface SavedReport {
+  id: number;
+  thread_id: string;
+  content: string;
+  created_at: string;
+  stock_data: ChatStreamStockData;
+  verification?: Verification;
+}
+
+export async function recordStockView(stock: ResearchStock) {
+  const resp = await apiAuth("/research/recent", { method: "POST", body: JSON.stringify(stock) });
+  if (!resp.ok) throw new Error("未能同步浏览记录");
+}
+
+export async function getRecentResearch(signal: AbortSignal): Promise<RecentResearch> {
+  const resp = await apiAuth("/research/recent", { signal });
+  if (!resp.ok) throw new Error("近期研究暂时不可用");
+  return resp.json();
+}
+
+export async function getSavedReport(id: string, signal: AbortSignal): Promise<SavedReport> {
+  const resp = await apiAuth("/research/reports/" + encodeURIComponent(id), { signal });
+  if (resp.status === 404) throw new Error("近期研究中找不到这份报告，请返回首页查看最新报告或从历史对话中查找。");
+  if (!resp.ok) throw new Error("报告暂时无法打开，请稍后重试。");
+  return resp.json();
 }
 
 export interface ChatStreamHandlers {
   onMeta?: (meta: { thread_id?: string; stock_code?: string; stock_name?: string; market?: string }) => void;
+  onStatus?: (message: string) => void;
   onDelta?: (content: string) => void;
   onStockData?: (data: ChatStreamStockData | null) => void;
-  onDone?: (info: { message_id?: number; thread_id?: string; content?: string }) => void;
+  onDone?: (info: { message_id?: number; thread_id?: string; content?: string; verification?: Verification }) => void;
   onError?: (message: string) => void;
 }
 
@@ -185,11 +276,11 @@ export async function sendChatMessageStream(
   threadId = "",
   handlers: ChatStreamHandlers = {},
   signal?: AbortSignal,
+  report?: { code: string; market: "sh" | "sz" },
 ) {
-  const resp = await fetch(`${API_BASE}/chat/stream`, {
+  const resp = await apiAuth("/chat/stream", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ message, thread_id: threadId }),
+    body: JSON.stringify({ message, thread_id: threadId, report }),
     signal,
   });
   if (!resp.ok) {
@@ -201,6 +292,7 @@ export async function sendChatMessageStream(
   const reader = resp.body.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
+  let finished = false;
   for (;;) {
     const { value, done } = await reader.read();
     buffer += decoder.decode(value ?? new Uint8Array(), { stream: !done });
@@ -213,13 +305,16 @@ export async function sendChatMessageStream(
       if (payload === "[DONE]") continue;
       try {
         const msg = JSON.parse(payload);
+        if (msg.type === "done" || msg.type === "error") finished = true;
         if (msg.type === "meta") handlers.onMeta?.(msg);
+        else if (msg.type === "status") handlers.onStatus?.(msg.message);
         else if (msg.type === "delta") handlers.onDelta?.(msg.content ?? "");
         else if (msg.type === "stock_data") handlers.onStockData?.(msg.stock_data);
         else if (msg.type === "done") handlers.onDone?.({
           message_id: msg.message_id,
           thread_id: msg.thread_id,
           content: msg.content,
+          verification: msg.verification,
         });
         else if (msg.type === "error") handlers.onError?.(msg.message);
       } catch {
@@ -228,6 +323,7 @@ export async function sendChatMessageStream(
     }
     if (done) break;
   }
+  if (!finished) throw new Error("回答生成中断，请稍后重试。");
 }
 
 export async function getStockSignal(code: string, market = "sz") {
@@ -247,16 +343,38 @@ export interface ThreadWatch {
   last_rating?: string;
   last_price?: number;
   last_signal_ts?: number;
+  // live signal board state (advice lives on the watch row, not in the chat timeline)
+  last_score?: number;
+  last_confidence?: number;
+  last_advice?: string;
+  last_advice_ts?: number;
+  last_advice_trigger?: string;
+}
+
+export interface ConclusionItem {
+  id: number;
+  code: string;
+  name: string;
+  market: string;
+  rating: string;
+  score: number;
+  confidence: number;
+  summary: string;
+  reason: string;
+  components: Array<{ name: string; score: number; detail: string }>;
+  trigger: string;
+  source: string;
+  created_at: string;
 }
 
 export async function getThreadWatches(threadId: string) {
-  const resp = await fetch(`${API_BASE}/chat/threads/${encodeURIComponent(threadId)}/watches`);
-  if (!resp.ok) return [];
+  const resp = await apiAuth(`/chat/threads/${encodeURIComponent(threadId)}/watches`);
+  if (!resp.ok) throw new Error("加载盯盘失败");
   return resp.json() as Promise<ThreadWatch[]>;
 }
 
 export async function addThreadWatch(threadId: string, code: string, market = "sz", name = "") {
-  const resp = await fetch(`${API_BASE}/chat/threads/${encodeURIComponent(threadId)}/watches`, {
+  const resp = await apiAuth(`/chat/threads/${encodeURIComponent(threadId)}/watches`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ code, market, name }),
@@ -268,26 +386,40 @@ export async function addThreadWatch(threadId: string, code: string, market = "s
   return resp.json();
 }
 
-export async function removeThreadWatch(threadId: string, code: string) {
-  const resp = await fetch(`${API_BASE}/chat/threads/${encodeURIComponent(threadId)}/watches?code=${encodeURIComponent(code)}`, {
+export async function removeThreadWatch(threadId: string, code: string, market: string) {
+  const resp = await apiAuth(`/chat/threads/${encodeURIComponent(threadId)}/watches?code=${encodeURIComponent(code)}&market=${encodeURIComponent(market)}`, {
     method: "DELETE",
   });
   if (!resp.ok) throw new Error("移除盯盘失败");
   return resp.json();
 }
 
-export async function refreshThreadWatch(threadId: string, code: string) {
-  const resp = await fetch(`${API_BASE}/chat/threads/${encodeURIComponent(threadId)}/watches/refresh`, {
+export async function refreshThreadWatch(threadId: string, code: string, market: string) {
+  const resp = await apiAuth(`/chat/threads/${encodeURIComponent(threadId)}/watches/refresh`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ code }),
+    body: JSON.stringify({ code, market }),
   });
   if (!resp.ok) throw new Error("刷新建议失败");
   return resp.json();
 }
 
+/** Conclusion version history for one stock (L3: traceable view changes). */
+export async function getConclusions(code: string, market: string, limit = 20) {
+  const resp = await apiAuth(`/conclusions?code=${encodeURIComponent(code)}&market=${encodeURIComponent(market)}&limit=${limit}`);
+  if (!resp.ok) return { code, items: [] as ConclusionItem[] };
+  return resp.json() as Promise<{ code: string; items: ConclusionItem[] }>;
+}
+
+/** Latest two conclusions side by side, with which factors flipped. */
+export async function getConclusionDiff(code: string, market: string) {
+  const resp = await apiAuth(`/conclusions/diff?code=${encodeURIComponent(code)}&market=${encodeURIComponent(market)}`);
+  if (!resp.ok) throw new Error("获取结论版本失败");
+  return resp.json();
+}
+
 export async function getChatThreadMessages(threadId: string) {
-  const resp = await fetch(`${API_BASE}/chat/threads/${threadId}`);
+  const resp = await apiAuth(`/chat/threads/${threadId}`);
   if (!resp.ok) return [];
   return resp.json();
 }
@@ -296,74 +428,66 @@ export async function updateChatThread(threadId: string, data: { title?: string;
   const params = new URLSearchParams();
   if (data.title !== undefined) params.set("title", data.title);
   if (data.pinned !== undefined) params.set("pinned", String(data.pinned));
-  const resp = await fetch(`${API_BASE}/chat/threads/${threadId}?${params.toString()}`, { method: "PATCH" });
+  const resp = await apiAuth(`/chat/threads/${threadId}?${params.toString()}`, { method: "PATCH" });
   if (!resp.ok) throw new Error("Update failed");
   return resp.json();
 }
 
 export async function deleteChatThread(threadId: string) {
-  const resp = await fetch(`${API_BASE}/chat/threads/${threadId}`, { method: "DELETE" });
+  const resp = await apiAuth(`/chat/threads/${threadId}`, { method: "DELETE" });
   if (!resp.ok) throw new Error("Delete failed");
   return resp.json();
 }
 
 // --- Portfolio APIs ---
 
-export async function getPortfolio() {
-  return cached("pf", 15, async () => {
-    const resp = await fetch(`${API_BASE}/portfolio`);
-    return resp.json();
-  });
+export async function getPortfolio(): Promise<Portfolio> {
+  const resp = await apiAuth("/portfolio");
+  if (!resp.ok) throw new Error("获取持仓失败");
+  return resp.json();
 }
 
-export async function uploadPortfolioImage(file: File) {
+export async function uploadPortfolioImage(file: File): Promise<{ items: HoldingInput[] }> {
   const formData = new FormData();
   formData.append("file", file);
-  const resp = await fetch(`${API_BASE}/portfolio/upload`, {
+  const resp = await apiAuth(`/portfolio/upload`, {
     method: "POST",
     body: formData,
   });
   if (!resp.ok) {
-    const err = await resp.json();
-    throw new Error(err.detail || "Upload failed");
+    const err = await resp.json().catch(() => null);
+    throw new Error(err?.detail || "截图识别失败，请稍后重试");
   }
   return resp.json();
 }
 
-export async function updatePortfolioItems(items: Array<{
-  stock_code: string;
-  stock_name: string;
-  asset_type?: string;
-  quantity: number;
-  cost_price: number;
-  current_price?: number;
-}>) {
-  const resp = await fetch(`${API_BASE}/portfolio/items`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ items }),
-  });
-  if (!resp.ok) throw new Error("Update failed");
+export async function updatePortfolioItems(items: HoldingInput[]) {
+  const resp = await apiAuth("/portfolio/items", { method: "PUT", body: JSON.stringify({ items }) });
+  if (!resp.ok) {
+    const error = await resp.json().catch(() => null);
+    throw new Error(typeof error?.detail === "string" ? error.detail : "请核对持仓代码、数量和金额后重试");
+  }
+}
+
+export async function removePortfolioItem(id: number) {
+  const resp = await apiAuth("/portfolio/items/" + id, { method: "DELETE" });
+  if (!resp.ok) throw new Error("移除失败，请刷新后重试");
+}
+
+export async function getPortfolioRisk() {
+  const resp = await apiAuth("/portfolio/risk");
+  if (!resp.ok) return { sharpe_ratio: null, max_drawdown: null };
   return resp.json();
 }
 
-
-export async function getPortfolioRisk() {
-  return cached("pfr", 30, async () => {
-    const resp = await fetch(`${API_BASE}/portfolio/risk`);
-    if (!resp.ok) return { sharpe_ratio: null, max_drawdown: null };
-    return resp.json();
-  });
-}
-
 export async function getPortfolioDiagnosis() {
-  const resp = await fetch(`${API_BASE}/portfolio/diagnosis`);
+  const resp = await apiAuth(`/portfolio/diagnosis`);
   if (!resp.ok) return { concentration: null, items: [], summary: "" };
   return resp.json();
 }
 
 export async function deletePortfolio() {
-  const resp = await fetch(`${API_BASE}/portfolio`, { method: "DELETE" });
+  const resp = await apiAuth(`/portfolio`, { method: "DELETE" });
   if (!resp.ok) throw new Error("Delete failed");
   return resp.json();
 }
@@ -419,13 +543,13 @@ export async function getGlobalIndices() {
 // --- User Profile APIs ---
 
 export async function getUserProfile() {
-  const resp = await fetch(`${API_BASE}/user/profile`);
+  const resp = await apiAuth(`/user/profile`);
   if (!resp.ok) return { investment_style: 'medium_term', risk_preference: 'moderate', focus_industries: '', focus_stocks: '' };
   return resp.json();
 }
 
 export async function getAlerts() {
-  const resp = await fetch(`${API_BASE}/alerts`);
+  const resp = await apiAuth(`/alerts`);
   if (!resp.ok) return { alerts: [], updated_at: null };
   return resp.json();
 }
@@ -436,7 +560,7 @@ export async function updateUserProfile(data: {
   focus_industries?: string;
   focus_stocks?: string;
 }) {
-  const resp = await fetch(`${API_BASE}/user/profile`, {
+  const resp = await apiAuth(`/user/profile`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data),

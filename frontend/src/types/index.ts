@@ -1,31 +1,36 @@
 export interface StockQuote {
   code: string;
   name: string;
+  market?: string;
+  source?: string;
+  as_of?: string | null;
   price: number;
   change_pct: number;
-  change_amount: number;
-  volume: number;
-  amount: number;
-  high: number;
-  low: number;
-  open: number;
-  pre_close: number;
-  turnover: number;
+  change_amount: number | null;
+  volume: number | null;
+  amount: number | null;
+  high: number | null;
+  low: number | null;
+  open: number | null;
+  pre_close: number | null;
+  turnover: number | null;
 }
 
 export interface KlineItem {
+  source?: string;
   date: string;
   open: number;
   high: number;
   low: number;
   close: number;
   volume: number;
-  amount: number;
+  amount: number | null;
 }
 
 export interface StockSearchResult {
   code: string;
   name: string;
+  market?: string;
 }
 
 export interface MarketIndex {
@@ -75,23 +80,37 @@ export interface ChatHistoryItem {
   created_at: string;
 }
 
-export interface PortfolioItem {
-  id: number;
+export interface HoldingInput {
+  id?: number;
   stock_code: string;
   stock_name: string;
   asset_type: 'stock' | 'fund' | 'etf';
+  quantity?: number;
+  cost_price?: number;
+  current_price?: number;
+  holding_amount?: number;
+  cost_amount?: number;
+  daily_return?: number | null;
+  daily_date?: string | null;
+  sector?: string;
+}
+
+export interface PortfolioItem extends HoldingInput {
+  id: number;
+  market: 'sh' | 'sz' | 'fund';
   quantity: number;
   cost_price: number;
   current_price: number;
-  value?: number;
-  profit_loss?: number;
-  profit_pct?: number;
-  holding_amount?: number;
-  cost_amount?: number;
-  holding_return?: number;
-  daily_return?: number;
-  daily_return_pct?: number;
-  sector?: string;
+  holding_amount: number;
+  cost_amount: number;
+  holding_return: number;
+  value: number;
+  profit_loss: number;
+  profit_pct: number | null;
+  daily_return: number | null;
+  daily_return_pct: number | null;
+  source: string;
+  as_of: string | null;
 }
 
 export interface Portfolio {
@@ -101,15 +120,8 @@ export interface Portfolio {
   total_value: number;
   total_cost: number;
   total_profit: number;
-  total_profit_pct: number;
-}
-
-export interface RecognizedItem {
-  stock_code: string;
-  stock_name: string;
-  quantity: number;
-  cost_price: number;
-  current_price?: number;
+  total_profit_pct: number | null;
+  total_daily_return: number | null;
 }
 
 export interface DiagnosisItem {

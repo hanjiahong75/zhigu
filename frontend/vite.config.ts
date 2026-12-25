@@ -8,6 +8,12 @@ export default defineConfig({
     host: "0.0.0.0",
     allowedHosts: true,
     proxy: {
+      "/api/chat/stream": {
+        target: "http://127.0.0.1:8000",
+        changeOrigin: true,
+        // A tool or verification round may be silent for longer than 30 seconds.
+        timeout: 0,
+      },
       "/api": {
         target: "http://127.0.0.1:8000",
         changeOrigin: true,

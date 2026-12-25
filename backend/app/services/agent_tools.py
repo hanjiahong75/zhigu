@@ -1,10 +1,13 @@
-﻿"""Agent tools: OpenAI-compatible function calling definitions + executor."""
+"""Agent tools: OpenAI-compatible function calling definitions + executor."""
 
 import json
 import logging
 from sqlalchemy.orm import Session
 
-from .stock_data import search_stocks, get_realtime_quote, get_kline_data, get_market_indices
+from .stock_data import (
+    search_stocks, get_realtime_quote, get_kline_data, get_market_indices,
+    verify_kline_consistency,
+)
 from .technical import calc_all_indicators
 from .signal_service import compute_signal
 from .retrieval import build_context_prompt
@@ -17,7 +20,7 @@ from .global_data import (
 )
 
 
-logger = logging.getLogger("wechat")
+logger = logging.getLogger("zhigu")
 
 # ── Tool definitions (OpenAI function calling format) ──
 
@@ -289,6 +292,14 @@ AGENT_SYSTEM_PROMPT = """你是"知股"，一位专业、严谨的A股智能投�
 - get_global_quote: 海外实时行情
 - get_global_kline: 海外K线数据
 - get_global_indicators: 海外技术指标 + 多空信号
+- get_strategy_signal: 综合策略信号（五因子加权：均线/MACD/RSI/布林带/量比 → 评级+得分+置信度）
+
+## 数据质量
+`get_kline_data` 会返回 `data_quality` 字段（跨源一致性校验结果）：
+- `verdict = "一致"`：可直接使用
+- `"轻微偏差"`：可用，但避免基于最后一根 K 线做精确推断
+- `"冲突"`：两个数据源分歧较大，**必须在回答中说明数据存在冲突**，不要强行下结论
+- `checked = false`：未能校验（次源不可用/非日周月线/海外标的），按单源数据正常使用即可
 
 ## 工作流程
 1. 用户提及股票时：先 search_stock 确认代码 → 获取行情 + K线 + 指标 → 综合分析
@@ -354,8 +365,11 @@ def _search_stock_news_impl(code: str, max_results: int = 5) -> list[dict]:
         return []
 
 
-def execute_tool(tool_name: str, arguments: dict) -> str:
+def execute_tool(tool_name: str, arguments: dict, *, user_id: int | None = None) -> str:
     """Execute a tool by name and return JSON result string."""
+    # 只接受服务端传入的账号，模型构造的 arguments 不能指定数据归属。
+    if user_id is None and tool_name in {"get_watchlist", "get_portfolio", "get_portfolio_risk", "retrieve_stock_memories"}:
+        return json.dumps({"error": "请先登录后再查询个人数据"}, ensure_ascii=False)
     db = SessionLocal()
     try:
         if tool_name == "search_stock":
@@ -387,7 +401,8 @@ def execute_tool(tool_name: str, arguments: dict) -> str:
                 "open": quote.get("open"),
                 "high": quote.get("high"),
                 "low": quote.get("low"),
-                "amount_yi": round(quote.get("amount", 0) / 1e8, 2) if quote.get("amount") else 0,
+                "amount_yi": round(quote["amount"] / 1e8, 2) if quote.get("amount") is not None else None,
+                "market": quote.get("market"), "source": quote.get("source"), "as_of": quote.get("as_of"),
                 "turnover": quote.get("turnover"),
             }, ensure_ascii=False)
 
@@ -401,6 +416,7 @@ def execute_tool(tool_name: str, arguments: dict) -> str:
                 return json.dumps({"error": f"未获取到{code}的K线数据"}, ensure_ascii=False)
             summary = {
                 "total_bars": len(kline),
+                "source": kline[-1].get("source"),
                 "first_date": kline[0]["date"] if kline else "",
                 "last_date": kline[-1]["date"] if kline else "",
                 "latest_close": kline[-1]["close"] if kline else 0,
@@ -409,6 +425,12 @@ def execute_tool(tool_name: str, arguments: dict) -> str:
                     for b in kline[-5:]
                 ] if len(kline) >= 5 else [],
             }
+            # L3: attach an independent cross-source verdict so the model can tell a
+            # stale/wrong bar from a real one instead of trusting a single feed.
+            try:
+                summary["data_quality"] = verify_kline_consistency(code, market, klt)
+            except Exception:
+                summary["data_quality"] = {"checked": False, "verdict": "未校验"}
             return json.dumps(summary, ensure_ascii=False)
 
         elif tool_name == "get_technical_indicators":
@@ -454,14 +476,14 @@ def execute_tool(tool_name: str, arguments: dict) -> str:
             return json.dumps({"indices": overview}, ensure_ascii=False)
 
         elif tool_name == "get_watchlist":
-            items = db.query(WatchlistItem).filter(WatchlistItem.is_active == True).all()
+            items = db.query(WatchlistItem).filter(WatchlistItem.user_id == user_id, WatchlistItem.is_active == True).all()
             return json.dumps({
                 "count": len(items),
                 "stocks": [{"code": i.code, "name": i.name, "market": i.market} for i in items],
             }, ensure_ascii=False)
 
         elif tool_name == "get_portfolio":
-            portfolio = get_portfolio_with_prices(db)
+            portfolio = get_portfolio_with_prices(db, user_id)
             if not portfolio or not portfolio.get("items"):
                 return json.dumps({"has_portfolio": False, "message": "暂无持仓数据"}, ensure_ascii=False)
             items = []
@@ -473,7 +495,10 @@ def execute_tool(tool_name: str, arguments: dict) -> str:
                     "quantity": item.get("quantity", 0),
                     "cost_price": item.get("cost_price", 0),
                     "current_price": item.get("current_price", 0),
-                    "profit": item.get("profit", 0),
+                    "value": item["value"],
+                    "cost_amount": item["cost_amount"],
+                    "profit": item["profit_loss"],
+                    "source": item["source"],
                 })
             return json.dumps({
                 "has_portfolio": True,
@@ -484,14 +509,14 @@ def execute_tool(tool_name: str, arguments: dict) -> str:
             }, ensure_ascii=False)
 
         elif tool_name == "get_portfolio_risk":
-            risk = calc_portfolio_risk(db)
+            risk = calc_portfolio_risk(db, user_id)
             return json.dumps(risk, ensure_ascii=False)
 
         elif tool_name == "retrieve_stock_memories":
             code = arguments.get("code", "")
             query = arguments.get("query", "")
             max_items = arguments.get("max_items", 5)
-            context = build_context_prompt(code, query, max_items)
+            context = build_context_prompt(code, query, max_items, user_id=user_id)
             if not context:
                 return json.dumps({"found": False, "message": f"未找到{code}的历史分析"}, ensure_ascii=False)
             return json.dumps({"found": True, "context": context[:800]}, ensure_ascii=False)

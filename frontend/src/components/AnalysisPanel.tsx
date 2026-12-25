@@ -1,4 +1,4 @@
-﻿import { Card, Tag, Spin, Statistic, Row, Col } from "antd";
+import { Card, Tag, Spin, Statistic, Row, Col } from "antd";
 import {
   RiseOutlined,
   FallOutlined,
@@ -55,27 +55,27 @@ export default function AnalysisPanel({ analysis, quote, loading, memoryContext,
     >
       <Row gutter={16} style={{ marginBottom: 16 }}>
         <Col span={4}>
-          <Statistic title="开盘" value={quote.open} precision={2} />
+          <Statistic title="开盘" value={quote.open ?? "—"} precision={2} />
         </Col>
         <Col span={4}>
-          <Statistic title="最高" value={quote.high} precision={2} />
+          <Statistic title="最高" value={quote.high ?? "—"} precision={2} />
         </Col>
         <Col span={4}>
-          <Statistic title="最低" value={quote.low} precision={2} />
+          <Statistic title="最低" value={quote.low ?? "—"} precision={2} />
         </Col>
         <Col span={4}>
-          <Statistic title="昨收" value={quote.pre_close} precision={2} />
+          <Statistic title="昨收" value={quote.pre_close ?? "—"} precision={2} />
         </Col>
         <Col span={4}>
           <Statistic
             title="成交额"
-            value={quote.amount > 1e8 ? quote.amount / 1e8 : quote.amount}
+            value={quote.amount == null ? "—" : quote.amount > 1e8 ? quote.amount / 1e8 : quote.amount}
             precision={2}
-            suffix={quote.amount > 1e8 ? "亿" : "元"}
+            suffix={quote.amount == null ? "" : quote.amount > 1e8 ? "亿" : "元"}
           />
         </Col>
         <Col span={4}>
-          <Statistic title="换手率" value={quote.turnover} precision={2} suffix="%" />
+          <Statistic title="换手率" value={quote.turnover ?? "—"} precision={2} suffix={quote.turnover == null ? "" : "%"} />
         </Col>
       </Row>
       <Card className="card-hover stock-card-enter"

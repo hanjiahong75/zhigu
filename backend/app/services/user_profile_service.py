@@ -5,8 +5,10 @@ from ..models.database import SessionLocal
 from ..models.stock import UserProfile
 
 
-def get_or_create_profile(db: Session, user_id: int = 1) -> UserProfile:
+def get_or_create_profile(db: Session, user_id: int) -> UserProfile:
     """Get existing profile or create default for user_id."""
+    if user_id is None:
+        raise ValueError("投资偏好操作需要登录")
     profile = db.query(UserProfile).filter(UserProfile.user_id == user_id).first()
     if not profile:
         profile = UserProfile(user_id=user_id)
@@ -18,7 +20,7 @@ def get_or_create_profile(db: Session, user_id: int = 1) -> UserProfile:
 
 def update_profile(
     db: Session,
-    user_id: int = 1,
+    user_id: int,
     investment_style: str | None = None,
     risk_preference: str | None = None,
     focus_industries: str | None = None,
@@ -39,9 +41,9 @@ def update_profile(
     return profile
 
 
-def build_profile_context(db: Session, user_id: int = 1) -> str:
+def build_profile_context(db: Session, user_id: int) -> str:
     """Build a user-profile context string for system prompt injection (R10 appropriateness)."""
-    if db is None:
+    if db is None or user_id is None:
         return ""
     try:
         profile = db.query(UserProfile).filter(UserProfile.user_id == user_id).first()

@@ -13,8 +13,9 @@ export default function MarketBar() {
           getMarketIndices(),
           getGlobalIndices(),
         ]);
-        const cn = (cnData.indices || []).slice(0, 3);
-        const gl = (globalData.indices || []).slice(0, 4);
+        const cn = cnData.slice(0, 3);
+        const gl = globalData.flatMap((group: { indices: MarketIndex[] }) => group.indices)
+          .filter((item: MarketIndex) => !cn.some((idx: MarketIndex) => idx.code === item.code.replace(/^[01]\./, ""))).slice(0, 4);
         setIndices([...cn, ...gl]);
       } catch {
         // silent

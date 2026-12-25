@@ -1,0 +1,58 @@
+.study-report {
+  container-type: inline-size;
+  overflow-wrap: anywhere;
+  margin: 28px auto;
+  padding-top: 24px;
+  border-top: 1px solid var(--border-color);
+  scroll-margin-top: 16px;
+}
+.study-report[aria-busy=true] { min-height: 70dvh; }
+.saved-report .study-report > time {
+  display: block; font-size: 13px; color: var(--text-muted); margin-bottom: 10px;
+}
+.study-report header { margin-bottom: 18px; }
+.report-title, .report-values, .study-report footer, .period-title, .study-report [role=status] {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px;
+}
+.report-title > span, .report-values, .report-evidence, .study-report footer, .study-report [role=status] {
+  color: var(--text-muted); font-size: 13px;
+}
+.study-report .report-title h2 { font-size: 24px; }
+.report-title h2 span { color: var(--desk-accent); }
+.study-report .ant-btn-text { color: var(--text-secondary); }
+.study-report [role=status], .study-report .ant-alert { margin-top: 18px; }
+.study-report h3 { margin: 0; font-size: 17px; font-weight: 620; }
+.study-report .chat-markdown { font-size: 15px; line-height: 1.78; }
+.report-lead .chat-markdown { font-size: clamp(17px, 2cqi, 20px); line-height: 1.7; letter-spacing: -.015em; }
+.period-readings {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 24px 0;
+  padding: 22px 0; border-radius: 20px; background: var(--bg-sidebar);
+}
+.period-readings section { padding: 0 clamp(16px, 2.4cqi, 28px); }
+.period-readings section + section { border-left: 1px solid var(--border-color); }
+.period-title { justify-content: space-between; }
+.period-title svg { color: var(--desk-accent); }
+.period-readings small { display: block; color: var(--text-muted); font-size: 12px; margin: 4px 0 9px; }
+.period-readings em, .report-evidence > p { color: var(--text-primary); font-style: normal; font-weight: 600; }
+.period-readings em { margin-left: 8px; }
+.report-topic, .report-risk { margin: 22px 0; }
+.report-values { gap: 4px 20px; margin: 6px 0; }
+.report-values b { color: var(--text-primary); font-weight: 550; }
+.report-risk h3::before {
+  content: ""; display: inline-block; width: 4px; height: .95em; margin-right: 8px;
+  border-radius: 4px; background: #e59a22; vertical-align: -.09em;
+}
+.report-risk .chat-markdown { margin-top: 6px; }
+.report-evidence { padding: 12px 0; border-block: 1px solid var(--border-color); }
+.report-evidence p { margin: 6px 0; }
+.report-evidence summary { cursor: pointer; padding: 4px 0; }
+.report-evidence summary:hover, .study-report footer .anticon-check-circle { color: var(--desk-accent); }
+.study-report footer { justify-content: space-between; margin-top: 18px; }
+.study-report footer .ant-btn { box-shadow: none; height: 36px; }
+@container (max-width: 680px) {
+  .period-readings { grid-template-columns: 1fr; padding: 0 18px; }
+  .period-readings section { padding: 16px 0; }
+  .period-readings section + section { border-left: 0; border-top: 1px solid var(--border-color); }
+  .report-title { flex-direction: column; gap: 0; align-items: start; }
+  .study-report .report-title h2 { font-size: 20px; }
+}

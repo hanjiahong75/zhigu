@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { StockQuote } from "../types";
+import { quoteKey } from "./client";
 
 const API_BASE = "/api";
 
@@ -11,11 +12,11 @@ interface QuoteStreamMessage {
 
 /**
  * Subscribe to the backend realtime quote SSE stream (M2).
- * EventSource auto-reconnects on network errors. Returns quotes keyed by code.
+ * EventSource auto-reconnects on network errors. Keys include the exchange.
  */
-export function useQuoteStream(codes: string[], interval = 10, enabled = true) {
+export function useQuoteStream(items: {code: string; market: string}[], interval = 10, enabled = true) {
   const [quotes, setQuotes] = useState<Record<string, StockQuote>>({});
-  const codesKey = codes.join(",");
+  const codesKey = items.map(quoteKey).join(",");
 
   useEffect(() => {
     if (!enabled || codesKey.length === 0) {
@@ -31,7 +32,9 @@ export function useQuoteStream(codes: string[], interval = 10, enabled = true) {
         if (msg.type === "quotes" && Array.isArray(msg.quotes)) {
           setQuotes((prev) => {
             const next: Record<string, StockQuote> = { ...prev };
-            for (const q of msg.quotes) next[q.code] = q;
+            for (const q of msg.quotes) {
+              if (q.market) next[quoteKey({ code: q.code, market: q.market })] = q;
+            }
             return next;
           });
         }

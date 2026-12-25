@@ -1,6 +1,7 @@
-﻿import { useState, useRef, useEffect, useCallback } from "react";
-import { Modal, Typography, Tag, Spin, Skeleton, Empty, message } from "antd";
-import { SearchOutlined, FundOutlined, PlusOutlined, CheckOutlined, ArrowUpOutlined, ArrowDownOutlined } from "@ant-design/icons";
+import { useSearchParams } from "react-router-dom";
+import { useState, useRef, useEffect, useCallback, useMemo } from "react";
+import { Modal, Typography, Spin, Skeleton, Empty, message, Segmented, Button } from "antd";
+import { SearchOutlined, FundOutlined, PlusOutlined, CheckOutlined, ArrowUpOutlined, ArrowDownOutlined, ReloadOutlined } from "@ant-design/icons";
 import { createChart, ColorType } from "lightweight-charts";
 import { searchFunds, getFundNav, getFundRecommendations, getFundHoldings, addToWatchlist, getWatchlist, removeFromWatchlist } from "../api/client";
 import { useTheme } from "../api/ThemeContext";
@@ -31,12 +32,94 @@ interface FundSearchItem {
 interface FundCard {
   code: string; name: string; nav: number | null; daily_return: number | null;
   return_1m: number | null; return_1y: number | null;
+  return_3m?: number | null; return_6m?: number | null; return_ytd?: number | null;
+  fee?: string | null;
 }
 interface FundDetail {
   code: string; name: string; fund_type: string; company: string; setup_date: string;
   manager: string; nav: number; daily_return: number | null; nav_date: string;
   period_returns: Record<string, number | null>;
   nav_history: Array<{ date: string; nav: number; daily_return: number | null }>;
+}
+
+/** One leaderboard column. `priority` drives progressive column dropping on narrow panes. */
+interface FundColumn {
+  key: string;
+  label: string;
+  width: string;
+  align: "left" | "right";
+  sortable?: boolean;
+  priority: 1 | 2 | 3;
+  heat?: boolean;
+}
+
+const FUND_COLUMNS: FundColumn[] = [
+  { key: "rank", label: "#", width: "44px", align: "left", priority: 1 },
+  { key: "name", label: "基金名称", width: "minmax(190px, 1fr)", align: "left", priority: 1 },
+  { key: "nav", label: "单位净值", width: "92px", align: "right", sortable: true, priority: 1 },
+  { key: "daily_return", label: "日涨跌", width: "84px", align: "right", sortable: true, priority: 1, heat: true },
+  { key: "return_1m", label: "近1月", width: "80px", align: "right", sortable: true, priority: 1, heat: true },
+  { key: "return_3m", label: "近3月", width: "80px", align: "right", sortable: true, priority: 2, heat: true },
+  { key: "return_6m", label: "近6月", width: "80px", align: "right", sortable: true, priority: 3, heat: true },
+  { key: "return_ytd", label: "今年来", width: "80px", align: "right", sortable: true, priority: 2, heat: true },
+  { key: "return_1y", label: "近1年", width: "86px", align: "right", sortable: true, priority: 1, heat: true },
+  { key: "fee", label: "手续费", width: "72px", align: "right", sortable: true, priority: 3 },
+];
+
+const SORT_KEYS = new Set(FUND_COLUMNS.filter((c) => c.sortable).map((c) => c.key));
+
+function toNumber(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+
+/** Sort helper. Nulls sink to the bottom in BOTH directions so ranks stay meaningful. */
+function sortFunds(funds: FundCard[], key: string, dir: "asc" | "desc"): FundCard[] {
+  const valueOf = (f: FundCard): number | null => {
+    if (key === "fee") {
+      const n = parseFloat(String(f.fee ?? "").replace("%", ""));
+      return Number.isFinite(n) ? n : null;
+    }
+    return toNumber((f as unknown as Record<string, unknown>)[key]);
+  };
+  return [...funds].sort((a, b) => {
+    const va = valueOf(a);
+    const vb = valueOf(b);
+    if (va === null && vb === null) return a.code.localeCompare(b.code);
+    if (va === null) return 1;
+    if (vb === null) return -1;
+    if (va === vb) return a.code.localeCompare(b.code);
+    return dir === "asc" ? va - vb : vb - va;
+  });
+}
+
+/** Heat overlay: magnitude normalised against the column max, drawn over the row bg. */
+function heatStyle(v: number | null, max: number): React.CSSProperties {
+  if (v === null || !max) return {};
+  const alpha = 0.05 + 0.2 * Math.min(Math.abs(v) / max, 1);
+  if (v > 0) return { background: `rgba(239,68,68,${alpha.toFixed(3)})` };
+  if (v < 0) return { background: `rgba(34,197,94,${alpha.toFixed(3)})` };
+  return {};
+}
+
+/** Measures the pane width so the column set matches the real space.
+ *  Uses a CALLBACK ref: the table only mounts after the data loads, so a plain
+ *  useEffect([]) would run while the node is still null and never observe it. */
+function useElementWidth<T extends HTMLElement>() {
+  const [width, setWidth] = useState(0);
+  const observerRef = useRef<ResizeObserver | null>(null);
+  const measureRef = useCallback((node: T | null) => {
+    observerRef.current?.disconnect();
+    observerRef.current = null;
+    if (!node) return;
+    setWidth(node.clientWidth);
+    const ro = new ResizeObserver((entries) => {
+      for (const e of entries) setWidth(e.contentRect.width);
+    });
+    ro.observe(node);
+    observerRef.current = ro;
+  }, []);
+  useEffect(() => () => observerRef.current?.disconnect(), []);
+  return [measureRef, width] as const;
 }
 
 export default function FundPage() {
@@ -46,6 +129,9 @@ export default function FundPage() {
   const [searching, setSearching] = useState(false);
   const [recommendations, setRecommendations] = useState<Record<string, FundCard[]>>({});
   const [recLoading, setRecLoading] = useState(true);
+  const [activeCategory, setActiveCategory] = useState<string>("hot");
+  const [sortKey, setSortKey] = useState("return_1y");
+  const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
   const [detail, setDetail] = useState<FundDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
@@ -56,20 +142,21 @@ export default function FundPage() {
 
   const chartRef = useRef<HTMLDivElement>(null);
   const chartInstance = useRef<ReturnType<typeof createChart> | undefined>(undefined);
-  const scrollRefs = useRef<Record<string, HTMLDivElement | null>>({});
-  const scrollAnimRef = useRef<Record<string, number>>({});
+  const [tableWrapRef, tableWidth] = useElementWidth<HTMLDivElement>();
 
   const bgColor = isDark ? "#1a1a1a" : "#f5f5f5";
   const textColor = isDark ? "#ccc" : "#333";
   const gridColor = isDark ? "#2a2a2a" : "#e0e0e0";
 
-  // Load recommendations on mount
-  useEffect(() => {
+  const loadRecommendations = useCallback(() => {
+    setRecLoading(true);
     getFundRecommendations()
       .then(setRecommendations)
       .catch(() => {})
       .finally(() => setRecLoading(false));
   }, []);
+
+  useEffect(() => { loadRecommendations(); }, [loadRecommendations]);
 
   // Search
   const doSearch = useCallback((kw: string) => {
@@ -85,7 +172,7 @@ export default function FundPage() {
   };
 
   // Detail modal
-  const openDetail = async (fund: FundSearchItem | FundCard) => {
+  const openDetail = async (fund: { code: string }) => {
     setDetailLoading(true);
     setModalOpen(true);
     try {
@@ -93,22 +180,28 @@ export default function FundPage() {
       setDetail(data);
       getFundHoldings(fund.code).then(setHoldings).catch(() => setHoldings(null));
       const wl = await getWatchlist().catch(() => []);
-      setInWatchlist(Array.isArray(wl) ? wl.some((i: any) => i.code === fund.code) : false);
+      setInWatchlist(Array.isArray(wl) ? wl.some((i: any) => i.code === fund.code && i.market === "fund") : false);
     } catch {
       setDetail(null);
     }
     setDetailLoading(false);
   };
 
+  const [params] = useSearchParams();
+  const fundCode = params.get("code");
+  useEffect(() => {
+    if (fundCode) openDetail({ code: fundCode });
+  }, [fundCode]);
+
   const toggleWatchlist = async () => {
     if (!detail) return;
     try {
       if (inWatchlist) {
-        await removeFromWatchlist(detail.code);
+        await removeFromWatchlist(detail.code, "fund");
         setInWatchlist(false);
         message.success("已取消自选");
       } else {
-        await addToWatchlist(detail.code, detail.name, "sz");
+        await addToWatchlist(detail.code, detail.name, "fund");
         setInWatchlist(true);
         message.success("已加自选");
       }
@@ -117,32 +210,71 @@ export default function FundPage() {
     }
   };
 
-  // Horizontal auto-scroll on hover
+  // ── Ranked leaderboard derivation ──
+  const activeFunds = useMemo(() => recommendations[activeCategory] || [], [recommendations, activeCategory]);
+  const sortedFunds = useMemo(() => sortFunds(activeFunds, sortKey, sortDir), [activeFunds, sortKey, sortDir]);
+  const hasAnyData = useMemo(
+    () => CATEGORIES.some((c) => (recommendations[c.key] || []).length > 0),
+    [recommendations],
+  );
+
+  // The column set must match the grid template exactly, so both derive from one filter.
+  // (Hiding cells with display:none would leave orphaned grid tracks and misalign columns.)
+  // Thresholds are the measured table width the columns must fit into, with a small margin:
+  // 10 cols need ~948px, 8 cols ~780px, 5 cols ~536px.
+  const effWidth = tableWidth || 1200;
+  const maxPriority = effWidth >= 960 ? 3 : effWidth >= 800 ? 2 : 1;
+  const visibleColumns = useMemo(() => FUND_COLUMNS.filter((c) => c.priority <= maxPriority), [maxPriority]);
+  const gridTemplate = useMemo(() => visibleColumns.map((c) => c.width).join(" "), [visibleColumns]);
+
+  // If the active sort column gets dropped on a narrow pane, fall back to the default.
   useEffect(() => {
-    const animFrames = scrollAnimRef.current;
-    return () => { Object.values(animFrames).forEach(cancelAnimationFrame); };
-  }, []);
-
-  const startScroll = (key: string) => {
-    const el = scrollRefs.current[key];
-    if (!el) return;
-    const speed = 0.4; // pixels per frame
-    const scroll = () => {
-      if (el.scrollLeft >= el.scrollWidth - el.clientWidth) {
-        el.scrollLeft = 0;
-      } else {
-        el.scrollLeft += speed;
-      }
-      scrollAnimRef.current[key] = requestAnimationFrame(scroll);
-    };
-    scroll();
-  };
-
-  const stopScroll = (key: string) => {
-    if (scrollAnimRef.current[key]) {
-      cancelAnimationFrame(scrollAnimRef.current[key]);
-      delete scrollAnimRef.current[key];
+    if (!visibleColumns.some((c) => c.key === sortKey)) {
+      setSortKey("return_1y");
+      setSortDir("desc");
     }
+  }, [visibleColumns, sortKey]);
+
+  // If the selected category has no data, fall back to the first one that does.
+  useEffect(() => {
+    if (!recLoading && !activeFunds.length) {
+      const first = CATEGORIES.find((c) => (recommendations[c.key] || []).length > 0);
+      if (first && first.key !== activeCategory) setActiveCategory(first.key);
+    }
+  }, [recLoading, activeFunds, recommendations, activeCategory]);
+
+  const heatMax = useMemo(() => {
+    const out: Record<string, number> = {};
+    for (const col of FUND_COLUMNS) {
+      if (!col.heat) continue;
+      let mx = 0;
+      for (const f of sortedFunds) {
+        const v = toNumber((f as unknown as Record<string, unknown>)[col.key]);
+        if (v !== null) mx = Math.max(mx, Math.abs(v));
+      }
+      out[col.key] = mx;
+    }
+    return out;
+  }, [sortedFunds]);
+
+  /** Category context line: how many listed, plus average and leader on the default metric. */
+  const summary = useMemo(() => {
+    const vals = activeFunds.map((f) => toNumber(f.return_1y)).filter((v): v is number => v !== null);
+    if (!vals.length) return null;
+    const avg = vals.reduce((a, b) => a + b, 0) / vals.length;
+    const best = activeFunds.reduce<FundCard | null>((acc, f) => {
+      const v = toNumber(f.return_1y);
+      if (v === null) return acc;
+      if (!acc || (toNumber(acc.return_1y) ?? -Infinity) < v) return f;
+      return acc;
+    }, null);
+    return { count: activeFunds.length, avg, best };
+  }, [activeFunds]);
+
+  const handleSort = (key: string) => {
+    if (!SORT_KEYS.has(key)) return;
+    if (key === sortKey) setSortDir((d) => (d === "desc" ? "asc" : "desc"));
+    else { setSortKey(key); setSortDir("desc"); }
   };
 
   // NAV chart
@@ -184,46 +316,42 @@ export default function FundPage() {
     return "var(--text-secondary)";
   };
 
-  const FundCardItem = ({ fund }: { fund: FundCard }) => {
+  const renderCell = (col: FundColumn, fund: FundCard, idx: number) => {
+    const cls = `fund-cell${col.align === "right" ? " is-right" : ""}`;
+    if (col.key === "rank") {
+      return (
+        <div key={col.key} className={cls}>
+          <span className={`rank-badge${idx < 3 ? " is-top" : ""}`}>{idx + 1}</span>
+        </div>
+      );
+    }
+    if (col.key === "name") {
+      return (
+        <div key={col.key} className={cls}>
+          <div className="fund-name" title={fund.name}>{fund.name}</div>
+          <div className="fund-code">{fund.code}</div>
+        </div>
+      );
+    }
+    if (col.key === "fee") {
+      return <div key={col.key} className={`${cls} num`}>{fund.fee ?? "-"}</div>;
+    }
+    if (col.key === "nav") {
+      return <div key={col.key} className={`${cls} num`}>{fund.nav != null ? fund.nav.toFixed(4) : "-"}</div>;
+    }
+    const v = toNumber((fund as unknown as Record<string, unknown>)[col.key]);
     return (
-    <div
-      onClick={() => openDetail(fund)}
-      style={{
-        minWidth: 180, maxWidth: 180, padding: 12, borderRadius: 8,
-        background: "var(--bg-secondary)", cursor: "pointer",
-        border: "1px solid var(--border-color)", flexShrink: 0,
-        transition: "background 0.15s",
-      }}
-      onMouseEnter={(e) => (e.currentTarget.style.background = "var(--bg-hover)")}
-      onMouseLeave={(e) => (e.currentTarget.style.background = "var(--bg-secondary)")}
-    >
-      <Text strong style={{ fontSize: 13, color: "var(--text-primary)", display: "block", lineHeight: "18px", height: 36, overflow: "hidden" }}>
-        {fund.name}
-      </Text>
-      <Text style={{ fontSize: 11, color: "var(--text-muted)" }}>{fund.code}</Text>
-      <div style={{ marginTop: 6, display: "flex", alignItems: "baseline", gap: 6 }}>
-        <Text style={{ fontSize: 16, fontWeight: 700, color: "var(--text-primary)" }}>
-          {fund.nav?.toFixed(4) ?? "-"}
-        </Text>
-        <Text style={{ fontSize: 12, color: pctColor(fund.daily_return) }}>
-          {formatPct(fund.daily_return)}
-        </Text>
+      <div key={col.key} className={`${cls} num`} style={{ color: pctColor(v) }}>
+        <span className="heat" style={heatStyle(v, heatMax[col.key] ?? 0)}>{formatPct(v)}</span>
       </div>
-      <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
-        <Text style={{ fontSize: 11, color: "var(--text-muted)" }}>近1月</Text>
-        <Text style={{ fontSize: 11, color: pctColor(fund.return_1m), fontWeight: 500 }}>
-          {formatPct(fund.return_1m)}
-        </Text>
-      </div>
-      <div style={{ display: "flex", gap: 8 }}>
-        <Text style={{ fontSize: 11, color: "var(--text-muted)" }}>近1年</Text>
-        <Text style={{ fontSize: 11, color: pctColor(fund.return_1y), fontWeight: 500 }}>
-          {formatPct(fund.return_1y)}
-        </Text>
-      </div>
-    </div>
-  );
+    );
   };
+
+  const tabOptions = CATEGORIES.map((c) => ({
+    label: `${c.icon} ${c.label}`,
+    value: c.key,
+    disabled: !(recommendations[c.key] || []).length,
+  }));
 
   return (
     <div style={{ flex: 1, display: "flex", flexDirection: "column", overflow: "hidden" }}>
@@ -241,66 +369,88 @@ export default function FundPage() {
         />
       </div>
 
-      {/* Content: search results or recommendations */}
+      {/* Content: search results, or the ranked leaderboard */}
       <div style={{ flex: 1, overflow: "auto" }}>
         {keyword ? (
-          // Search results
           <>
             {searching ? (
               <div style={{ padding: 24 }}><Skeleton active paragraph={{ rows: 6 }} /></div>
             ) : results.length === 0 ? (
               <Empty description="未找到相关基金" style={{ marginTop: 60 }} />
             ) : (
-              results.map((fund) => (
-                <div key={fund.code} onClick={() => openDetail(fund)}
-                  style={{ padding: "12px 16px", borderBottom: "1px solid var(--border-color)", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "space-between" }}
-                  onMouseEnter={(e) => (e.currentTarget.style.background = "var(--bg-hover)")}
-                  onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
-                >
-                  <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                    <FundOutlined style={{ color: "var(--text-muted)", fontSize: 16 }} />
-                    <div>
-                      <Text strong style={{ fontSize: 14, color: "var(--text-primary)" }}>{fund.name}</Text>
-                      <Text style={{ fontSize: 12, color: "var(--text-muted)", marginLeft: 8 }}>{fund.code}</Text>
+              <div className="fund-search-list">
+                {results.map((fund) => (
+                  <div key={fund.code} className="fund-search-row" onClick={() => openDetail(fund)}>
+                    <FundOutlined className="fund-search-icon" />
+                    <div className="fund-search-main">
+                      <div className="fund-name" title={fund.name}>{fund.name}</div>
+                      <div className="fund-code">{fund.code} · {fund.fund_type}</div>
                     </div>
                   </div>
-                  <Tag style={{ fontSize: 10, background: "var(--bg-secondary)", border: "none", color: "var(--text-secondary)" }}>{fund.fund_type}</Tag>
-                </div>
-              ))
+                ))}
+              </div>
             )}
           </>
+        ) : recLoading ? (
+          <div style={{ display: "flex", justifyContent: "center", padding: 60 }}><Spin size="large" /></div>
+        ) : !hasAnyData ? (
+          <Empty description="暂无基金榜单数据，请稍后重试" style={{ marginTop: 60 }}>
+            <Button icon={<ReloadOutlined />} onClick={loadRecommendations}>重试</Button>
+          </Empty>
         ) : (
-          // Recommendations
-          <div style={{ padding: "8px 0" }}>
-            {recLoading ? (
-              <div style={{ display: "flex", justifyContent: "center", padding: 60 }}><Spin size="large" /></div>
-            ) : (
-              CATEGORIES.map((cat) => {
-                const funds = recommendations[cat.key] || [];
-                if (!funds.length) return null;
-                return (
-                  <div key={cat.key} style={{ padding: "4px 0" }}>
-                    <div style={{ padding: "8px 16px", display: "flex", alignItems: "center", gap: 6 }}>
-                      <Text style={{ fontSize: 12 }}>{cat.icon}</Text>
-                      <Text strong style={{ fontSize: 14, color: "var(--text-primary)" }}>{cat.label}</Text>
-                    </div>
-                    <div
-                      ref={(el) => { scrollRefs.current[cat.key] = el; }}
-                      onMouseEnter={() => startScroll(cat.key)}
-                      onMouseLeave={() => stopScroll(cat.key)}
-                      style={{
-                        display: "flex", gap: 10, padding: "4px 16px 12px",
-                        overflowX: "auto", scrollbarWidth: "none",
-                      }}
-                    >
-                      {funds.map((fund) => (
-                        <FundCardItem key={fund.code} fund={fund} />
-                      ))}
-                    </div>
-                  </div>
-                );
-              })
+          <div style={{ padding: "10px 16px 20px" }}>
+            <div className="fund-tabs-bar">
+              <Segmented value={activeCategory} onChange={(v) => setActiveCategory(String(v))} options={tabOptions} />
+            </div>
+
+            {summary && (
+              <div className="fund-summary">
+                上榜 <b>{summary.count}</b> 只
+                <span className="fund-summary-sep">·</span>
+                平均近1年 <b style={{ color: pctColor(summary.avg) }}>{formatPct(summary.avg)}</b>
+                {summary.best && (
+                  <>
+                    <span className="fund-summary-sep">·</span>
+                    领涨 <b>{summary.best.name}</b>{" "}
+                    <b style={{ color: pctColor(summary.best.return_1y) }}>{formatPct(summary.best.return_1y)}</b>
+                  </>
+                )}
+              </div>
             )}
+
+            <div ref={tableWrapRef} className="fund-table" role="table">
+              <div className="fund-rank-head" style={{ gridTemplateColumns: gridTemplate }} role="row">
+                {visibleColumns.map((col) => {
+                  const active = !!col.sortable && col.key === sortKey;
+                  return (
+                    <div
+                      key={col.key}
+                      role="columnheader"
+                      className={`fund-cell${col.align === "right" ? " is-right" : ""}${col.sortable ? " sortable" : ""}${active ? " is-active" : ""}`}
+                      onClick={col.sortable ? () => handleSort(col.key) : undefined}
+                      title={col.sortable ? `按${col.label}排序` : undefined}
+                    >
+                      {col.label}
+                      {col.sortable && <span className="sort-arrow">{active ? (sortDir === "asc" ? "▲" : "▼") : "↕"}</span>}
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="apple-stagger">
+                {sortedFunds.map((fund, idx) => (
+                  <div
+                    key={fund.code}
+                    role="row"
+                    className="fund-rank-row"
+                    style={{ gridTemplateColumns: gridTemplate }}
+                    onClick={() => openDetail(fund)}
+                  >
+                    {visibleColumns.map((col) => renderCell(col, fund, idx))}
+                  </div>
+                ))}
+              </div>
+            </div>
           </div>
         )}
       </div>

@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react";
-import { Skeleton, Typography } from "antd";
+import { Empty, Skeleton, Typography } from "antd";
 import { ArrowUpOutlined, ArrowDownOutlined } from "@ant-design/icons";
 import { getGlobalIndices } from "../api/client";
 
@@ -47,10 +47,11 @@ export default function MarketPage({ onSelectIndex }: Props) {
 
   return (
     <div style={{ flex: 1, overflow: "auto" }}>
+      {!groups.length && <Empty description="暂无指数行情" />}
       {groups.map((group) => (
-        <div key={group.country} style={{ padding: "12px 20px 0" }}>
-          <Text strong style={{ fontSize: 13, color: "var(--text-primary)" }}>
-            {FLAGS[group.country] || ""} {group.country}
+        <div key={group.country} className="market-region" style={{ padding: "12px 20px 0" }}>
+          <Text strong style={{ fontSize: "var(--region-size, 13px)", color: "var(--text-primary)" }}>
+            <span className="region-flag">{FLAGS[group.country] || ""} </span>{group.country}
           </Text>
           <div style={{
             display: "flex", gap: 10, marginTop: 8,
@@ -58,12 +59,12 @@ export default function MarketPage({ onSelectIndex }: Props) {
             flexWrap: "wrap",
           }}>
             {group.indices.map((idx) => (
-              <div
+              <button type="button"
                 key={idx.code}
                 onClick={() => onSelectIndex?.(idx.code, idx.name, idx.market)}
                 style={{
                   flex: "1 1 160px", maxWidth: 220, minWidth: 150,
-                  padding: "10px 14px", borderRadius: 8,
+                  padding: "var(--index-padding, 10px 14px)", borderRadius: "var(--index-radius, 8px)", textAlign: "left",
                   background: "var(--bg-secondary)",
                   border: "1px solid var(--border-color)",
                   cursor: "pointer",
@@ -72,7 +73,7 @@ export default function MarketPage({ onSelectIndex }: Props) {
                 onMouseEnter={(e) => (e.currentTarget.style.background = "var(--bg-hover)")}
                 onMouseLeave={(e) => (e.currentTarget.style.background = "var(--bg-secondary)")}
               >
-                <Text style={{ fontSize: 11, color: "var(--text-secondary)" }}>{idx.name}</Text>
+                <Text style={{ fontSize: "var(--index-size, 11px)", color: "var(--text-secondary)" }}>{idx.name}</Text>
                 <div style={{ display: "flex", alignItems: "baseline", gap: 8, marginTop: 4, flexWrap: "wrap" }}>
                   <Text style={{
                     fontSize: 18, fontWeight: 600,
@@ -88,7 +89,7 @@ export default function MarketPage({ onSelectIndex }: Props) {
                     {" "}{idx.change_pct > 0 ? "+" : ""}{idx.change_pct}%
                   </Text>
                 </div>
-              </div>
+              </button>
             ))}
           </div>
         </div>

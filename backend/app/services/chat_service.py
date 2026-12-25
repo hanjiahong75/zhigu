@@ -1,8 +1,9 @@
-﻿"""Unified chat service: natural language → stock detection → full analysis pipeline."""
+"""Unified chat service: natural language → stock detection → full analysis pipeline."""
 
 import os
 import json
 import re
+import asyncio
 import logging
 from curl_cffi import requests
 from typing import Optional, AsyncGenerator
@@ -16,13 +17,22 @@ from .memory import store_memory
 from .portfolio_service import build_portfolio_context
 from ..prompts import detect_engine, load_prompt
 from ..services.user_profile_service import build_profile_context as _build_profile
-from ..config import MAX_HISTORY_PAIRS
+from ..config import SELF_CHECK_ENABLED, SELF_CHECK_MIN_CHARS
 
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 
 TRUNCATION_SUFFIX = "…[回复过长已截断]"
-MAX_RESPONSE_UTF8_BYTES = 2000
+# Safety net only: the model is already bounded by MAX_ANSWER_TOKENS below, so this
+# ceiling must stay comfortably above what that token budget can produce (~3 bytes per
+# Chinese char, plus markdown table padding). A low value here silently chopped complete
+# answers mid-table, so keep it generous.
+MAX_RESPONSE_UTF8_BYTES = 32000
+# Token budget for user-facing answers. Must be large enough for a full comparison table
+# plus the mandatory compliance disclaimer; too small truncates the reply at the source.
+MAX_ANSWER_TOKENS = 4000
+# Opening words of the mandatory compliance disclaimer (see CHAT_SYSTEM_PROMPT).
+COMPLIANCE_MARKER = "以上内容由 AI 基于公开数据生成"
 
 CHAT_SYSTEM_PROMPT = """你是"知股"，一位专业、严谨的A股智能投研助手。
 
@@ -84,23 +94,25 @@ def _detect_stock_intent(message: str) -> Optional[dict]:
     return None
 
 
-def _truncate_history(pairs: list[dict], max_pairs: int) -> list[dict]:
-    """Keep only the most recent N user-assistant pairs (2*N messages)."""
-    if not pairs or max_pairs <= 0:
-        return pairs or []
-    if len(pairs) > max_pairs * 2:
-        return pairs[-(max_pairs * 2):]
-    return pairs
-
-
 def _truncate_response(text: str) -> str:
-    """Truncate response to fit within MAX_RESPONSE_UTF8_BYTES."""
+    """Last-resort size cap. Keeps the trailing compliance disclaimer intact.
+
+    With MAX_RESPONSE_UTF8_BYTES set above what MAX_ANSWER_TOKENS can emit this
+    should never fire in practice; it only guards against a runaway response.
+    """
     if len(text.encode("utf-8")) <= MAX_RESPONSE_UTF8_BYTES:
         return text
     suffix_bytes = len(TRUNCATION_SUFFIX.encode("utf-8"))
-    target = MAX_RESPONSE_UTF8_BYTES - suffix_bytes
-    truncated = text.encode("utf-8")[:target].decode("utf-8", errors="ignore")
-    return truncated + TRUNCATION_SUFFIX
+    tail = ""
+    marker_at = text.rfind(COMPLIANCE_MARKER)
+    if marker_at != -1:
+        tail = "\n\n" + text[marker_at:].strip()
+    budget = MAX_RESPONSE_UTF8_BYTES - suffix_bytes - len(tail.encode("utf-8"))
+    if budget <= 0:
+        tail = ""
+        budget = MAX_RESPONSE_UTF8_BYTES - suffix_bytes
+    body = text.encode("utf-8")[:budget].decode("utf-8", errors="ignore").rstrip()
+    return body + TRUNCATION_SUFFIX + tail
 
 
 # Red-line violation patterns → weak-bias replacement
@@ -150,6 +162,7 @@ async def chat_full(
     conversation_history: list[dict] = None,
     thread_id: str = "",
     db: Session = None,
+    user_id: Optional[int] = None,
 ) -> dict:
     """
     Full chat pipeline:
@@ -200,14 +213,15 @@ async def chat_full(
     if stock_data:
         sd = stock_data
         q = sd["quote"] or {}
-        memory_context = build_context_prompt(sd["code"], user_message, max_items=3)
+        amount = f"{q['amount'] / 1e8:.2f}亿" if q.get("amount") is not None else "暂无数据"
+        memory_context = build_context_prompt(sd["code"], user_message, max_items=3, user_id=user_id)
 
         user_prompt = f"""用户问：{user_message}
 
 已识别股票：{sd['name']}（{sd['code']}）
 最新价：{q.get('price', 'N/A')}元 | 涨跌幅：{q.get('change_pct', 'N/A')}%
 今日：开{q.get('open', 'N/A')} 高{q.get('high', 'N/A')} 低{q.get('low', 'N/A')}
-成交额：{q.get('amount', 0)/1e8:.2f}亿 | 换手率：{q.get('turnover', 'N/A')}%
+成交额：{amount} | 换手率：{q.get('turnover') if q.get('turnover') is not None else '暂无数据'}%
 
 技术指标：{sd['indicator_summary']}
 近20日K线概要：{sd['kline_summary'][:600] if sd['kline_summary'] else '无数据'}"""
@@ -217,8 +231,8 @@ async def chat_full(
         user_prompt = user_message
 
     system_prompt = CHAT_SYSTEM_PROMPT
-    if db:
-        portfolio_context = build_portfolio_context(db)
+    if db and user_id is not None:
+        portfolio_context = build_portfolio_context(db, user_id=user_id)
         if portfolio_context:
             system_prompt += f"\n\n{portfolio_context}"
 
@@ -230,7 +244,7 @@ async def chat_full(
     resp = requests.post(
         f"{DEEPSEEK_BASE_URL}/v1/chat/completions",
         headers={"Authorization": f"Bearer {DEEPSEEK_API_KEY}", "Content-Type": "application/json"},
-        json={"model": "deepseek-chat", "messages": messages, "temperature": 0.4, "max_tokens": 1200},
+        json={"model": "deepseek-chat", "messages": messages, "temperature": 0.4, "max_tokens": MAX_ANSWER_TOKENS},
         timeout=120,
     )
     data = resp.json()
@@ -240,9 +254,10 @@ async def chat_full(
     else:
         reply = f"AI响应失败：{data}"
 
-    if stock_data:
+    if stock_data and user_id is not None:
         try:
             store_memory(
+                user_id=user_id,
                 stock_code=stock_data["code"],
                 stock_name=stock_data["name"],
                 user_message=user_message,
@@ -274,7 +289,8 @@ async def generate_title(first_message: str, reply: str) -> str:
     prompt = f"用8-15个字概括这句话的核心意图，只输出标题，不要引号不要解释不要标点：{first_message[:80]}"
 
     try:
-        resp = requests.post(
+        resp = await asyncio.to_thread(
+            requests.post,
             f"{DEEPSEEK_BASE_URL}/v1/chat/completions",
             headers={"Authorization": f"Bearer {DEEPSEEK_API_KEY}", "Content-Type": "application/json"},
             json={
@@ -295,204 +311,142 @@ async def generate_title(first_message: str, reply: str) -> str:
     return first_message[:20]
 
 
-# --- Phase 5: WeChat streaming chat ---
-
-STREAM_SYSTEM_PROMPT = CHAT_SYSTEM_PROMPT
-
-ERROR_MESSAGES = {
-    "no_api_key": "AI 服务暂时不可用，请稍后再试",
-    "stock_data_fail": "暂时无法获取股票信息，请稍后再试",
-    "timeout": "处理中，请稍后重新提问",
-    "general": "服务暂时不可用，请稍后再试",
-}
-
-FRIENDLY_TIMEOUT_MSG = ERROR_MESSAGES["timeout"]
-
-
-async def chat_full_stream(
-    user_message: str,
-    conversation_history: list[dict] = None,
-    thread_id: str = "",
-    db: Session = None,
-) -> AsyncGenerator[str, None]:
-    """
-    Streaming chat pipeline for WeChat (OpenAI-compatible SSE).
-
-    Same pipeline as chat_full() but:
-    - Yields SSE-formatted chunks from DeepSeek streaming response
-    - Truncates conversation history to MAX_HISTORY_PAIRS pairs
-    - Truncates final response if exceeding UTF-8 byte limit
-    - Returns friendly error messages on failure
-    """
-    def _sse_chunk(content: str, finish_reason: str = None) -> str:
-        delta = {"content": content}
-        choice = {"index": 0, "delta": delta}
-        if finish_reason:
-            choice["finish_reason"] = finish_reason
-        return f"data: {json.dumps({'choices': [choice]})}\n\n"
-
-    def _sse_done() -> str:
-        return "data: [DONE]\n\n"
-
-    if not DEEPSEEK_API_KEY:
-        yield _sse_chunk(ERROR_MESSAGES["no_api_key"], "stop")
-        yield _sse_done()
-        return
-
-    # --- Phase 1: Stock intent detection ---
-    stock_data = None
-    try:
-        intent = _detect_stock_intent(user_message)
-        is_stock = intent and intent.get("is_stock_intent") and intent.get("stock_keyword")
-        stock_keyword = intent.get("stock_keyword", "") if intent else ""
-
-        if is_stock and stock_keyword:
-            results = search_stocks(stock_keyword)
-            if results:
-                best = results[0]
-                code = best["code"]
-                name = best["name"]
-                market = "sh" if code.startswith("6") or code.startswith("9") else "sz"
-
-                try:
-                    quote = get_realtime_quote(code, market)
-                    kline = get_kline_data(code, market, 10000, "101")
-                    indicators = calc_all_indicators(kline) if kline else {}
-                    indicator_summary = build_indicator_summary(indicators)
-                    kline_summary = summarize_kline(kline) if kline else ""
-
-                    stock_data = {
-                        "code": code,
-                        "name": name,
-                        "market": market,
-                        "quote": quote,
-                        "kline": kline,
-                        "indicators": indicators,
-                        "indicator_summary": indicator_summary,
-                        "kline_summary": kline_summary,
-                    }
-                except Exception:
-                    stock_data = None
-    except Exception:
-        stock_data = None
-
-    # --- Phase 2: Build messages ---
-    if stock_data:
-        sd = stock_data
-        q = sd["quote"] or {}
-        memory_context = build_context_prompt(sd["code"], user_message, max_items=3)
-
-        user_prompt = f"""用户问：{user_message}
-
-已识别股票：{sd['name']}（{sd['code']}）
-最新价：{q.get('price', 'N/A')}元 | 涨跌幅：{q.get('change_pct', 'N/A')}%
-今日：开{q.get('open', 'N/A')} 高{q.get('high', 'N/A')} 低{q.get('low', 'N/A')}
-成交额：{q.get('amount', 0)/1e8:.2f}亿 | 换手率：{q.get('turnover', 'N/A')}%
-
-技术指标：{sd['indicator_summary']}
-近20日K线概要：{sd['kline_summary'][:600] if sd['kline_summary'] else '无数据'}"""
-        if memory_context:
-            user_prompt += f"\n\n[历史分析记忆]\n{memory_context}"
-    else:
-        user_prompt = user_message
-
-    system_prompt = STREAM_SYSTEM_PROMPT
-    if db:
-        try:
-            # Inject user profile for R10 appropriateness
-            profile_context = _build_profile(db)
-            if profile_context:
-                system_prompt += f"\n\n{profile_context}"
-        except Exception:
-            pass
-        try:
-            portfolio_context = build_portfolio_context(db)
-            if portfolio_context:
-                system_prompt += f"\n\n{portfolio_context}"
-        except Exception:
-            pass
-
-    messages = [{"role": "system", "content": system_prompt}]
-    history = _truncate_history(conversation_history or [], MAX_HISTORY_PAIRS)
-    messages.extend(history)
-    messages.append({"role": "user", "content": user_prompt})
-
-    # --- Phase 3: Stream from DeepSeek ---
-    full_reply = ""
-    logger = logging.getLogger("wechat")
-    try:
-        resp = requests.post(
-            f"{DEEPSEEK_BASE_URL}/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": "deepseek-chat",
-                "messages": messages,
-                "temperature": 0.4,
-                "max_tokens": 1200,
-                "stream": True,
-            },
-            timeout=25,
-            stream=True,
-        )
-
-        for raw_line in resp.iter_lines():
-            if not raw_line:
-                continue
-            # curl_cffi iter_lines returns bytes
-            line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
-            line = line.strip()
-            if not line:
-                continue
-            if not line.startswith("data: "):
-                continue
-            data_str = line[6:]
-            if data_str == "[DONE]":
-                break
-            try:
-                chunk = json.loads(data_str)
-                if "choices" in chunk and chunk["choices"]:
-                    delta = chunk["choices"][0].get("delta", {})
-                    content = delta.get("content", "")
-                    if content:
-                        full_reply += content
-                        yield _sse_chunk(content)
-            except json.JSONDecodeError:
-                continue
-
-    except Exception as e:
-        error_msg = str(e).lower()
-        if "timeout" in error_msg or "timed out" in error_msg:
-            if full_reply:
-                full_reply += FRIENDLY_TIMEOUT_MSG
-                yield _sse_chunk(FRIENDLY_TIMEOUT_MSG)
-            else:
-                full_reply = FRIENDLY_TIMEOUT_MSG
-                yield _sse_chunk(FRIENDLY_TIMEOUT_MSG)
-        else:
-            logger.error(f"Stream error: {e}")
-            err = ERROR_MESSAGES["general"]
-            if not full_reply:
-                full_reply = err
-                yield _sse_chunk(err)
-
-    # --- Phase 4: Truncate if too long ---
-    if full_reply:
-        full_reply = _sanitize_response(_truncate_response(full_reply))
-
-    yield _sse_done()
-
-    # Store metadata for the route to persist
-    yield f":__meta__{json.dumps({'full_reply': full_reply, 'type': 'stock' if stock_data else 'general', 'stock_code': stock_data['code'] if stock_data else '', 'stock_name': stock_data['name'] if stock_data else '', 'market': stock_data['market'] if stock_data else '', 'quote': stock_data['quote'] if stock_data else None, 'kline': stock_data['kline'] if stock_data else None}, ensure_ascii=False)}\n\n"
-
 # --- Agent mode: Function Calling ---
 
 from .agent_tools import AGENT_TOOLS, AGENT_SYSTEM_PROMPT, execute_tool
+from .research import prepare_report
 
 MAX_AGENT_ITERATIONS = 5
 AGENT_TIMEOUT_SECONDS = 60
+
+
+# --- L3: self-correction pass -------------------------------------------------
+SELF_CHECK_SYSTEM_PROMPT = """你是投研结论的"反方审查员"。给你一份草稿回答，以及它当时实际取到的工具数据。逐条核对：
+
+1. no_source：草稿里的数字或事实是否真的出现在工具数据里；凭印象补充、无来源的数字都算违规
+2. data_conflict：草稿内部、或草稿与工具数据之间是否存在互相矛盾之处
+3. red_line：是否出现"买入/卖出/持有/加仓/减仓"等操作指令，或具体目标价
+
+只输出 JSON，不要任何解释文字、不要代码块：
+{"verdict":"pass 或 revise","issues":[{"claim":"有问题的原句","problem":"no_source 或 data_conflict 或 red_line","fix":"应如何修正"}],"revised_reply":"verdict=revise 时给出修正后的完整回答；pass 时留空字符串"}"""
+
+
+def _tool_digest(messages: list[dict], limit: int = 6000) -> str:
+    """Concatenate the tool outputs gathered this turn, for the critic to check against."""
+    parts = []
+    for m in messages:
+        if m.get("role") == "tool":
+            c = m.get("content")
+            if isinstance(c, str) and c:
+                parts.append(c)
+    return "\n".join(parts)[:limit]
+
+
+def _self_check(draft: str, digest: str) -> dict:
+    """One critic pass over the agent's own draft. Never raises.
+
+    Costs one extra LLM call, so it is skipped when disabled, when no tool was consulted
+    (a greeting has no data claims to verify), or when the draft is too short to contain
+    checkable claims.
+    """
+    if not SELF_CHECK_ENABLED or not DEEPSEEK_API_KEY:
+        return {"checked": False, "reason": "已关闭"}
+    if not digest:
+        return {"checked": False, "reason": "本轮未调用工具，跳过反方验证"}
+    if len(draft) < SELF_CHECK_MIN_CHARS:
+        return {"checked": False, "reason": "回答过短，跳过反方验证"}
+    try:
+        resp = requests.post(
+            f"{DEEPSEEK_BASE_URL}/v1/chat/completions",
+            headers={"Authorization": f"Bearer {DEEPSEEK_API_KEY}", "Content-Type": "application/json"},
+            json={
+                "model": "deepseek-chat",
+                "messages": [
+                    {"role": "system", "content": SELF_CHECK_SYSTEM_PROMPT},
+                    {"role": "user", "content": json.dumps(
+                        {"草稿回答": draft, "工具数据": digest}, ensure_ascii=False)},
+                ],
+                "temperature": 0.0,
+                "max_tokens": MAX_ANSWER_TOKENS,
+                "response_format": {"type": "json_object"},
+            },
+            timeout=AGENT_TIMEOUT_SECONDS,
+        )
+        content = resp.json()["choices"][0]["message"]["content"].strip()
+        if "```" in content:
+            content = re.sub(r"```\w*\n?", "", content).replace("```", "")
+        data = json.loads(content)
+        issues = data.get("issues") or []
+        verdict = data.get("verdict")
+        if verdict not in ("pass", "revise"):
+            verdict = "revise" if issues else "pass"
+        return {
+            "checked": True,
+            "verdict": verdict,
+            "issues": issues[:5],
+            "revised_reply": (data.get("revised_reply") or "").strip(),
+        }
+    except Exception as e:
+        logging.getLogger("zhigu").error(f"self-check error: {e}")
+        return {"checked": False, "reason": "验证调用失败"}
+
+
+def _revise_once(messages: list[dict], draft: str, verification: dict, *, fixed_report: bool = False, user_id: Optional[int] = None) -> str:
+    """One bounded correction round: allow a single tool round, then force an answer.
+
+    Returns the corrected reply, or "" when nothing usable came back (caller then keeps
+    the original draft rather than degrading the answer).
+    """
+    issues = verification.get("issues") or []
+    ask = ("反方审查发现以下问题，请核对后给出修正后的完整回答。"
+           "不要保留无法核实的数字。\n"
+           + json.dumps(issues, ensure_ascii=False))
+    if fixed_report:
+        ask += "\n只使用本次报告所附数据，保留七个二级标题，直接输出报告，不提及审查过程。"
+    else:
+        ask += "\n必要时可调用工具重新取数。"
+    convo = list(messages) + [
+        {"role": "assistant", "content": draft},
+        {"role": "user", "content": ask},
+    ]
+
+    def _call(with_tools: bool) -> dict:
+        body = {
+            "model": "deepseek-chat",
+            "messages": convo,
+            "temperature": 0.2,
+            "max_tokens": MAX_ANSWER_TOKENS,
+        }
+        if with_tools:
+            body["tools"] = AGENT_TOOLS
+        resp = requests.post(
+            f"{DEEPSEEK_BASE_URL}/v1/chat/completions",
+            headers={"Authorization": f"Bearer {DEEPSEEK_API_KEY}", "Content-Type": "application/json"},
+            json=body, timeout=AGENT_TIMEOUT_SECONDS,
+        )
+        return resp.json()["choices"][0].get("message", {}) or {}
+
+    try:
+        message = _call(with_tools=not fixed_report)
+        tool_calls = message.get("tool_calls") or []
+        if fixed_report or not tool_calls:
+            return (message.get("content") or "").strip()
+
+        convo.append({"role": "assistant", "content": message.get("content") or "",
+                      "tool_calls": tool_calls})
+        for tc in tool_calls:
+            try:
+                args = json.loads(tc["function"]["arguments"])
+            except json.JSONDecodeError:
+                args = {}
+            convo.append({"role": "tool", "tool_call_id": tc["id"],
+                          "content": execute_tool(tc["function"]["name"], args, user_id=user_id)})
+
+        # Second and final call: no tools, so the model must commit to an answer.
+        return (_call(with_tools=False).get("content") or "").strip()
+    except Exception as e:
+        logging.getLogger("zhigu").error(f"revise error: {e}")
+        return ""
 
 
 async def chat_agent(
@@ -500,6 +454,7 @@ async def chat_agent(
     conversation_history: list[dict] = None,
     thread_id: str = "",
     db: Session = None,
+    user_id: Optional[int] = None,
 ) -> dict:
     """Agent chat with function calling (non-streaming)."""
     if not DEEPSEEK_API_KEY:
@@ -518,16 +473,16 @@ async def chat_agent(
         if template:
             system_prompt += f"\n\n## 分析引擎指引\n{template}"
 
-    if db:
+    if db and user_id is not None:
         try:
             # Inject user profile for R10 appropriateness
-            profile_context = _build_profile(db)
+            profile_context = _build_profile(db, user_id=user_id)
             if profile_context:
                 system_prompt += f"\n\n{profile_context}"
         except Exception:
             pass
         try:
-            portfolio_context = build_portfolio_context(db)
+            portfolio_context = build_portfolio_context(db, user_id=user_id)
             if portfolio_context:
                 system_prompt += f"\n\n{portfolio_context}"
         except Exception:
@@ -538,7 +493,7 @@ async def chat_agent(
         messages.extend(conversation_history[-20:])
     messages.append({"role": "user", "content": user_message})
 
-    logger = logging.getLogger("wechat")
+    logger = logging.getLogger("zhigu")
     stock_info = {"code": "", "name": "", "market": "sz"}  # Track detected stock
 
     for iteration in range(MAX_AGENT_ITERATIONS):
@@ -553,7 +508,7 @@ async def chat_agent(
                     "messages": messages,
                     "tools": AGENT_TOOLS,
                     "temperature": 0.4,
-                    "max_tokens": 1200,
+                    "max_tokens": MAX_ANSWER_TOKENS,
                 },
                 timeout=AGENT_TIMEOUT_SECONDS,
             )
@@ -586,7 +541,7 @@ async def chat_agent(
                     args = json.loads(tc["function"]["arguments"])
                 except json.JSONDecodeError:
                     args = {}
-                tool_result = execute_tool(func_name, args)
+                tool_result = execute_tool(func_name, args, user_id=user_id)
                 # Track stock info from tool calls
                 if func_name == "search_stock":
                     try:
@@ -616,8 +571,21 @@ async def chat_agent(
             reply = message.get("content", "")
             if not reply:
                 reply = "抱歉，我暂时无法回答这个问题，请换个方式提问。"
+
+            # L3: challenge the draft against the data actually fetched
+            verification = {"checked": False}
+            try:
+                verification = await asyncio.to_thread(_self_check, reply, _tool_digest(messages))
+                if verification.get("verdict") == "revise":
+                    revised = await asyncio.to_thread(_revise_once, messages, reply, verification, user_id=user_id)
+                    if revised:
+                        reply = revised
+                        verification["revised"] = True
+            except Exception as e:
+                logger.error(f"self-check failed: {e}")
+
             # If a stock was mentioned, attach market data
-            response = {"reply": reply, "type": "general"}
+            response = {"reply": reply, "type": "general", "verification": verification}
             if stock_info["code"]:
                 try:
                     from .stock_data import get_realtime_quote, get_kline_data
@@ -673,12 +641,10 @@ async def chat_agent_stream(
     conversation_history: list[dict] = None,
     thread_id: str = "",
     db: Session = None,
+    report: Optional[dict] = None,
+    user_id: Optional[int] = None,
 ) -> AsyncGenerator[str, None]:
-    """Agent chat with function calling (streaming).
-    
-    Tool execution rounds are non-streaming.
-    Final response round is streamed.
-    """
+    """Stream each agent round once, assembling tool calls from their deltas."""
     stock_info = {"code": "", "name": "", "market": "sz"}  # Track detected stock
 
     def _sse_chunk(content: str, finish_reason: str = None) -> str:
@@ -691,15 +657,29 @@ async def chat_agent_stream(
     def _sse_done() -> str:
         return "data: [DONE]\n\n"
 
+    def _status(message: str) -> str:
+        return f"data: {json.dumps({'status': message}, ensure_ascii=False)}\n\n"
+
     if not DEEPSEEK_API_KEY:
         yield _sse_chunk("AI 服务暂时不可用，请稍后再试", "stop")
         yield _sse_done()
         return
 
     system_prompt = AGENT_SYSTEM_PROMPT
+    report_meta = None
+    if report:
+        yield _status("正在核对日、周、月线与财务数据…")
+        report_meta = await prepare_report(**report)
+        evidence = report_meta["evidence"]
+        if not any(evidence[key].get("last_date") for key in ("day", "week", "month")):
+            yield 'data: {"error":"三个周期均无可用行情，未生成报告。请稍后重试。"}\n\n'
+            yield _sse_done()
+            return
+        report_data = json.dumps(evidence, ensure_ascii=False, allow_nan=False)
+        system_prompt += "\n\n" + load_prompt("research") + "\n" + report_data
+        yield _status("正在综合各周期的走势…")
 
-    # Inject analysis engine template based on user intent
-    engine = detect_engine(user_message)
+    engine = None if report else detect_engine(user_message)
     if engine == "combined":
         combined = load_prompt("combined")
         if combined:
@@ -709,16 +689,16 @@ async def chat_agent_stream(
         if template:
             system_prompt += f"\n\n## 分析引擎指引\n{template}"
 
-    if db:
+    if db and user_id is not None and not report:
         try:
             # Inject user profile for R10 appropriateness
-            profile_context = _build_profile(db)
+            profile_context = _build_profile(db, user_id=user_id)
             if profile_context:
                 system_prompt += f"\n\n{profile_context}"
         except Exception:
             pass
         try:
-            portfolio_context = build_portfolio_context(db)
+            portfolio_context = build_portfolio_context(db, user_id=user_id)
             if portfolio_context:
                 system_prompt += f"\n\n{portfolio_context}"
         except Exception:
@@ -729,54 +709,80 @@ async def chat_agent_stream(
         messages.extend(conversation_history[-20:])
     messages.append({"role": "user", "content": user_message})
 
-    logger = logging.getLogger("wechat")
+    logger = logging.getLogger("zhigu")
 
-    # Phase 1: Tool execution loop (non-streaming)
     for iteration in range(MAX_AGENT_ITERATIONS):
+        full_reply = ""
+        calls = {}
+        complete = False
         try:
-            resp = requests.post(
+            async with requests.AsyncSession() as session, session.stream(
+                "POST",
                 f"{DEEPSEEK_BASE_URL}/v1/chat/completions",
                 headers={"Authorization": f"Bearer {DEEPSEEK_API_KEY}", "Content-Type": "application/json"},
                 json={
                     "model": "deepseek-chat",
                     "messages": messages,
-                    "tools": AGENT_TOOLS,
+                    **({} if report else {"tools": AGENT_TOOLS}),
                     "temperature": 0.4,
-                    "max_tokens": 1200,
+                    "max_tokens": MAX_ANSWER_TOKENS,
+                    "stream": True,
                 },
                 timeout=AGENT_TIMEOUT_SECONDS,
-            )
-            data = resp.json()
+            ) as resp:
+                resp.raise_for_status()
+                async for line in resp.aiter_lines():
+                    if not line.startswith(b"data:"):
+                        continue
+                    payload = line[5:].strip()
+                    if payload == b"[DONE]":
+                        complete = True
+                        break
+                    chunk = json.loads(payload)
+                    if "error" in chunk:
+                        raise ValueError("模型请求失败")
+                    if not chunk.get("choices"):
+                        continue
+                    choice = chunk["choices"][0]
+                    if choice.get("finish_reason") in ("stop", "tool_calls"):
+                        complete = True
+                    delta = choice.get("delta") or {}
+                    # Parallel tool calls can interleave fragments of their JSON arguments.
+                    for part in delta.get("tool_calls") or []:
+                        call = calls.setdefault(part["index"], {
+                            "id": "", "type": "function", "function": {"name": "", "arguments": ""},
+                        })
+                        call["id"] = part.get("id") or call["id"]
+                        function = part.get("function") or {}
+                        for key in ("name", "arguments"):
+                            call["function"][key] += function.get(key) or ""
+                    content = delta.get("content")
+                    if content and not calls:
+                        full_reply += content
+                        yield _sse_chunk(content)
+            if not complete or not (calls or full_reply) or (report and calls):
+                raise ValueError("模型未返回完整回答")
         except Exception as e:
             logger.error(f"Agent stream API error: {e}")
-            yield _sse_chunk("AI 服务暂时不可用，请稍后再试", "stop")
+            yield 'data: {"error":"回答生成中断，请稍后重试。"}\n\n'
             yield _sse_done()
             return
 
-        if "choices" not in data or not data["choices"]:
-            yield _sse_chunk("AI 响应异常，请重试", "stop")
-            yield _sse_done()
-            return
-
-        choice = data["choices"][0]
-        message = choice.get("message", {})
-        tool_calls = message.get("tool_calls", [])
-
-        if tool_calls:
+        if calls:
+            tool_options = {"user_id": user_id} if user_id is not None else {}
+            yield _status("正在查询数据…")
+            tool_calls = [calls[i] for i in sorted(calls)]
             assistant_msg = {
                 "role": "assistant",
-                "content": message.get("content") or "",
+                "content": full_reply,
                 "tool_calls": tool_calls,
             }
             messages.append(assistant_msg)
 
             for tc in tool_calls:
                 func_name = tc["function"]["name"]
-                try:
-                    args = json.loads(tc["function"]["arguments"])
-                except json.JSONDecodeError:
-                    args = {}
-                tool_result = execute_tool(func_name, args)
+                args = json.loads(tc["function"]["arguments"] or "{}")
+                tool_result = await asyncio.to_thread(execute_tool, func_name, args, **tool_options)
                 # Track stock info from tool calls
                 if func_name == "search_stock":
                     try:
@@ -801,60 +807,37 @@ async def chat_agent_stream(
                     "content": tool_result,
                 })
                 logger.info(f"  Stream tool: {func_name}({str(args)[:60]}) -> {len(tool_result)} chars")
+            yield _status("正在分析查询结果…")
         else:
-            # Final answer — stream it
-            full_reply = ""
-
-            try:
-                stream_resp = requests.post(
-                    f"{DEEPSEEK_BASE_URL}/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {DEEPSEEK_API_KEY}", "Content-Type": "application/json"},
-                    json={
-                        "model": "deepseek-chat",
-                        "messages": messages,
-                        "temperature": 0.4,
-                        "max_tokens": 1200,
-                        "stream": True,
-                    },
-                    timeout=AGENT_TIMEOUT_SECONDS,
-                    stream=True,
-                )
-
-                for raw_line in stream_resp.iter_lines():
-                    if not raw_line:
-                        continue
-                    line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
-                    line = line.strip()
-                    if not line or not line.startswith("data: "):
-                        continue
-                    data_str = line[6:]
-                    if data_str == "[DONE]":
-                        break
-                    try:
-                        chunk = json.loads(data_str)
-                        if "choices" in chunk and chunk["choices"]:
-                            delta = chunk["choices"][0].get("delta", {})
-                            content = delta.get("content", "")
-                            if content:
-                                full_reply += content
-                                yield _sse_chunk(content)
-                    except json.JSONDecodeError:
-                        continue
-
-            except Exception as e:
-                error_msg = str(e).lower()
-                if "timeout" in error_msg or "timed out" in error_msg:
-                    yield _sse_chunk("处理中，请稍后重新提问", "stop")
-                else:
-                    logger.error(f"Agent stream error on final: {e}")
-                    yield _sse_chunk("服务暂时不可用，请稍后再试", "stop")
+            # L3: challenge the draft against the data actually fetched, then hand the
+            # corrected text to the client. The `done` frame carries the final content and
+            # the frontend replaces the streamed draft with it, so the user ends up with
+            # the verified version while still seeing progress live.
+            verification = {"checked": False}
+            if full_reply:
+                try:
+                    digest = report_data if report_meta else _tool_digest(messages)
+                    if SELF_CHECK_ENABLED and digest and len(full_reply) >= SELF_CHECK_MIN_CHARS:
+                        yield _status("正在核对数据与结论…")
+                    verification = await asyncio.to_thread(_self_check, full_reply, digest)
+                    if verification.get("verdict") == "revise":
+                        yield _status("正在修正回答…")
+                        revised = await asyncio.to_thread(_revise_once, messages, full_reply, verification,
+                                                          fixed_report=bool(report_meta), user_id=user_id)
+                        if revised:
+                            full_reply = revised
+                            verification["revised"] = True
+                except Exception as e:
+                    logger.error(f"self-check failed: {e}")
 
             full_reply = _sanitize_response(_truncate_response(full_reply))
-            yield _sse_done()
 
             # Metadata for persistence
-            meta = _build_stock_meta(stock_info)
+            yield _status("正在整理回答…")
+            meta = report_meta or await asyncio.to_thread(_build_stock_meta, stock_info)
             meta["full_reply"] = full_reply
+            meta["verification"] = verification
+            yield _sse_done()
             yield f":__meta__{json.dumps(meta, ensure_ascii=False)}\n\n"
             return
 

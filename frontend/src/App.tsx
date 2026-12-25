@@ -3,17 +3,21 @@ import { useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from "react-router-dom";
 import { ConfigProvider, theme, Layout, Typography, Badge, App as AntApp, Button, Dropdown, Popover, Segmented, Switch } from "antd";
-import { UserOutlined, SettingOutlined } from "@ant-design/icons";
+import { UserOutlined, SettingOutlined, BellOutlined, DownOutlined, LogoutOutlined } from "@ant-design/icons";
 import zhCN from "antd/locale/zh_CN";
 import MarketBar from "./components/MarketBar";
 import ModuleNav from "./components/ModuleNav";
+import ThreadSidebar from "./components/ThreadSidebar";
+import LiveMarketPanel from "./components/LiveMarketPanel";
 import BottomNav from "./components/BottomNav";
 import StockDetailModal from "./components/StockDetailModal";
 import StockSearch from "./components/StockSearch";
 import LoginPage from "./pages/LoginPage";
 import HomePage from "./pages/HomePage";
+import SavedReportPage from "./pages/SavedReportPage";
 import RegisterPage from "./pages/RegisterPage";
 import SettingsPage from "./pages/SettingsPage";
+import UserCenterPage from "./pages/UserCenterPage";
 import NewsPage from "./pages/NewsPage";
 import MarketPage from "./pages/MarketPage";
 import WatchlistPage from "./pages/WatchlistPage";
@@ -23,7 +27,7 @@ import { AuthProvider, useAuth } from "./api/auth";
 import { ThemeProvider, useTheme } from "./api/ThemeContext";
 import { ChatProvider, useChat } from "./api/ChatContext";
 import type { StockQuote } from "./types";
-import { getWatchlist, getWatchlistQuotes } from "./api/client";
+import { getWatchlist, getWatchlistQuotes, INDEX_CODES } from "./api/client";
 import { useIsMobile } from "./hooks/useIsMobile";
 import "./animations.css";
 
@@ -33,10 +37,10 @@ const ALERT_THRESHOLD = 3;
 const ALERT_COOLDOWN_MS = 30 * 60 * 1000;
 const ALERT_ESCALATE_PP = 3;
 const ALERT_MAX = 50;
-const INDEX_CODES = new Set(["000001", "000300", "000016", "000688", "399001", "399006"]);
 
 interface AlertItem {
   code: string;
+  market: string;
   name: string;
   price: number;
   change_pct: number;
@@ -44,7 +48,9 @@ interface AlertItem {
 }
 
 /* Pages that show the shared search bar */
-const SEARCH_PAGES = ["/news", "/market", "/watchlist", "/funds", "/holdings"];
+const SEARCH_PAGES: Record<string, string> = {
+  "/news": "财经新闻", "/market": "全球行情", "/watchlist": "我的自选", "/funds": "基金", "/holdings": "我的持仓",
+};
 
 function AppLayout() {
   const { user, logout } = useAuth();
@@ -54,36 +60,50 @@ function AppLayout() {
   const location = useLocation();
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
   const [alertOpen, setAlertOpen] = useState(false);
-  const [alertThreshold, setAlertThreshold] = useState<number>(() => Number(localStorage.getItem("zhigu_alert_threshold")) || ALERT_THRESHOLD);
-  const [includeIndex, setIncludeIndex] = useState<boolean>(() => localStorage.getItem("zhigu_alert_index") === "1");
+  const [alertThreshold, setAlertThreshold] = useState<number>(() => Number(localStorage.getItem(`zhigu_alert_threshold:${user?.id}`)) || ALERT_THRESHOLD);
+  const [includeIndex, setIncludeIndex] = useState<boolean>(() => localStorage.getItem(`zhigu_alert_index:${user?.id}`) === "1");
   const lastReportRef = useRef<Map<string, { abs: number; up: boolean; ts: number }>>(new Map());
   const [detailStock, setDetailStock] = useState<{ code: string; name: string; market: string } | null>(null);
   const isMobile = useIsMobile();
+  const [panel, setPanel] = useState<"history" | "live" | null>(null);
+  const [unread, setUnread] = useState(false);
+  const closePanel = () => setPanel(null);
+  useEffect(() => { setPanel(null); }, [location.key, isMobile]);
+  useEffect(() => {
+    if (!panel) return;
+    const escape = (e: KeyboardEvent) => { if (e.key === "Escape") setPanel(null); };
+    window.addEventListener("keydown", escape);
+    return () => window.removeEventListener("keydown", escape);
+  }, [panel]);
 
-  const showSearch = SEARCH_PAGES.some((p) => location.pathname.startsWith(p));
+  const query = new URLSearchParams(location.search);
+  const stock = !isMobile && location.pathname === "/market" && query.get("code");
+  const pageTitle = !stock && SEARCH_PAGES[location.pathname];
 
   useEffect(() => {
     const poll = async () => {
       try {
         const items = await getWatchlist();
         if (items.length === 0) return;
-        const quotes = await getWatchlistQuotes(items.map((i: { code: string }) => i.code));
+        const quotes = await getWatchlistQuotes(items);
         const now = Date.now();
         const added: AlertItem[] = [];
         quotes.forEach((q: StockQuote) => {
-          const code = q.code;
-          const isIndex = INDEX_CODES.has(code) || code.includes(".");
+          const { code, market } = q;
+          if (!market) return;
+          const symbol = market + ":" + code;
+          const isIndex = INDEX_CODES.has(symbol) || code.includes(".");
           if (isIndex && !includeIndex) return;
           const abs = Math.abs(q.change_pct || 0);
           if (abs < alertThreshold) return;
-          const prev = lastReportRef.current.get(code);
+          const prev = lastReportRef.current.get(symbol);
           const up = (q.change_pct || 0) > 0;
           const escalated = !!prev && abs - prev.abs >= ALERT_ESCALATE_PP;
           const reversed = !!prev && up !== prev.up;
           const cooled = !!prev && (now - prev.ts < ALERT_COOLDOWN_MS) && !escalated && !reversed;
           if (cooled) return;
-          lastReportRef.current.set(code, { abs, up, ts: now });
-          added.push({ code, name: q.name, price: q.price || 0, change_pct: q.change_pct || 0, ts: now });
+          lastReportRef.current.set(symbol, { abs, up, ts: now });
+          added.push({ code, market, name: q.name, price: q.price, change_pct: q.change_pct, ts: now });
         });
         if (added.length > 0) setAlerts((prevList) => [...added, ...prevList].slice(0, ALERT_MAX));
       } catch { /* silent */ }
@@ -95,7 +115,7 @@ function AppLayout() {
 
   const userMenuItems = [
     { key: "settings", icon: <SettingOutlined />, label: "设置" },
-    { key: "logout", icon: <SettingOutlined />, label: "退出登录", danger: true },
+    { key: "logout", icon: <LogoutOutlined />, label: "退出登录", danger: true },
   ];
 
   const handleUserMenu = ({ key }: { key: string }) => {
@@ -104,7 +124,9 @@ function AppLayout() {
   };
 
   const handleSearchSelect = (code: string, name: string, market: string) => {
-    setDetailStock({ code, name, market });
+    if (market === "fund") navigate("/funds?" + new URLSearchParams({ code }));
+    else if (isMobile) setDetailStock({ code, name, market });
+    else navigate("/market?" + new URLSearchParams({ code, name, market }));
   };
 
   const handleAskAI = (code: string, name: string) => {
@@ -115,23 +137,22 @@ function AppLayout() {
   const handleSelectIndex = (code: string, name: string, market: string) => {
     // Use provided market from global indices, or infer from A-share codes
     const mkt = market || (code.startsWith("3") ? "sz" : "sh");
-    setDetailStock({ code, name, market: mkt });
+    handleSearchSelect(code.replace(/^[01]\.(?=\d{6}$)/, ""), name, mkt);
   };
 
   const openAlertStock = (a: AlertItem) => {
-    const market = a.code.includes(".") ? "us" : (a.code.startsWith("6") || a.code.startsWith("9") ? "sh" : "sz");
-    setDetailStock({ code: a.code, name: a.name, market });
+    handleSearchSelect(a.code, a.name, a.market);
     setAlertOpen(false);
   };
 
   const changeAlertThreshold = (v: number | string) => {
     setAlertThreshold(Number(v));
-    localStorage.setItem("zhigu_alert_threshold", String(v));
+    localStorage.setItem(`zhigu_alert_threshold:${user?.id}`, String(v));
   };
 
   const changeIncludeIndex = (v: boolean) => {
     setIncludeIndex(v);
-    localStorage.setItem("zhigu_alert_index", v ? "1" : "0");
+    localStorage.setItem(`zhigu_alert_index:${user?.id}`, v ? "1" : "0");
   };
 
   const alertContent = (
@@ -180,8 +201,8 @@ function AppLayout() {
 
 
   return (
-    <Layout style={{ height: "100vh", overflow: "hidden", background: "var(--bg-primary)" }}>
-      <Header className="glass-nav" style={{
+    <Layout className={isMobile ? "" : "zg-desktop"} style={{ height: "100vh", overflow: "hidden", background: "var(--bg-primary)" }}>
+      {isMobile && <Header className="glass-nav" style={{
         display: "flex", alignItems: "center", padding: "0 24px", height: 56,
       }}>
         <Title level={4} style={{ margin: 0, cursor: "pointer", color: "var(--text-primary)" }}
@@ -195,69 +216,89 @@ function AppLayout() {
             </Badge>
           </Popover>
         )}
-        {/* Phone: the index strip needs ~700px, so it is hidden below the breakpoint */}
-        {!isMobile && <MarketBar />}
         <div style={{ width: 8 }} />
         <Dropdown menu={{ items: userMenuItems, onClick: handleUserMenu }} placement="bottomRight">
           <Button type="text" icon={<UserOutlined />} style={{ marginLeft: 8 }}>
             {user?.nickname || user?.username || "用户"}
           </Button>
         </Dropdown>
-      </Header>
+      </Header>}
 
       <Content style={{
         flex: 1, display: "flex", flexDirection: isMobile ? "column" : "row",
         overflow: "hidden", position: "relative",
       }}>
-        <div className="bg-aurora" aria-hidden="true">
+        {isMobile && <div className="bg-aurora" aria-hidden="true">
           <div className="auth-blob auth-blob-1" />
           <div className="auth-blob auth-blob-2" />
           <div className="auth-blob auth-blob-3" />
-        </div>
+        </div>}
         {/* Module navigation: left rail on desktop, bottom tab bar on phones */}
-        {!isMobile && <ModuleNav />}
+        {!isMobile && <ModuleNav panel={panel} unread={unread}
+          onHistory={() => setPanel(panel === "history" ? null : "history")}
+          onLive={() => { setUnread(false); setPanel(panel === "live" ? null : "live"); }}>
+          <Popover content={alertContent} trigger="click" open={alertOpen} onOpenChange={setAlertOpen} placement="rightBottom">
+            <button type="button" className="rail-link" title="异动预警"><BellOutlined />异动预警<Badge count={alerts.length} size="small" /></button>
+          </Popover>
+          <Dropdown menu={{ items: userMenuItems, onClick: handleUserMenu }} trigger={["click"]} placement="topLeft">
+            <button type="button" className="rail-link rail-account" title="账户设置" aria-label="账户设置"><UserOutlined /><span>{user?.nickname || user?.username || "账户"}</span><DownOutlined /></button>
+          </Dropdown>
+        </ModuleNav>}
         {/* Content area */}
         <div style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0, overflow: "hidden", position: "relative", zIndex: 1 }}>
-          {/* Top bar: shared search (all pages except holdings) */}
-          {showSearch && (
-            <div className="glass-nav" style={{
+          {pageTitle && (
+            <div className={isMobile ? "glass-nav" : "desk-search"} style={{
               padding: "10px 24px", flexShrink: 0,
               // keep the search dropdown above the page content (backdrop-filter
               // makes this bar its own stacking context)
               position: "relative", zIndex: 100,
             }}>
-              <StockSearch
-                onSelect={handleSearchSelect}
-              />
+              {!isMobile && <h1>{pageTitle}</h1>}
+              <StockSearch onSelect={handleSearchSelect} />
+              {!isMobile && location.pathname === "/market" && <div className="desk-indices"><MarketBar /></div>}
             </div>
           )}
 
           {/* Page content area (flex: 1, overflow auto) — animated on route change */}
           <div
-            key={location.pathname}
-            className="apple-fade-in"
+            key={location.pathname + location.search}
+            className="apple-fade-in desk-content"
             style={{ flex: 1, display: "flex", flexDirection: "column", overflow: "hidden" }}
           >
-            <Routes location={location}>
-              <Route path="/home" element={<HomePage />} />
+            {stock ? <StockDetailModal inline open stockCode={stock} stockName={query.get("name") || stock}
+              market={query.get("market") || "sz"} onClose={() => location.key === "default" ? navigate("/market") : navigate(-1)}
+              onAskAI={handleAskAI} />
+            : <Routes location={location}>
+              <Route path="/home" element={<HomePage onSelect={handleSearchSelect} />} />
+              <Route path="/home/reports/:id" element={<SavedReportPage onSelect={handleSearchSelect} />} />
               <Route path="/news" element={<NewsPage />} />
               <Route path="/market" element={<MarketPage onSelectIndex={handleSelectIndex} />} />
-              <Route path="/watchlist" element={<WatchlistPage onSelectStock={handleSearchSelect} />} />
+              <Route path="/watchlist" element={<WatchlistPage onSelectStock={handleSearchSelect} alertThreshold={alertThreshold} includeIndex={includeIndex} />} />
               <Route path="/funds" element={<FundPage />} />
               <Route path="/holdings" element={<HoldingsPage />} />
+              <Route path="/settings" element={<div className="desk-settings"><SettingsPage /></div>} />
+              <Route path="/user" element={<div className="desk-settings"><UserCenterPage /></div>} />
               <Route path="*" element={<Navigate to="/home" replace />} />
-            </Routes>
+            </Routes>}
           </div>
 
-          <StockDetailModal
+          {isMobile && <StockDetailModal
             open={!!detailStock}
             stockCode={detailStock?.code || ""}
             stockName={detailStock?.name || ""}
             market={detailStock?.market || "sz"}
             onClose={() => setDetailStock(null)}
             onAskAI={handleAskAI}
-          />
+          />}
         </div>
+        {!isMobile && <>
+          {panel && <button type="button" className="desk-scrim" aria-label="关闭面板" onClick={closePanel} />}
+          {panel === "history" && <div className="desk-panel"><ThreadSidebar collapsed={false} onToggle={closePanel} /></div>}
+          <div className="desk-panel" hidden={panel !== "live"}>
+            <LiveMarketPanel expanded={panel === "live"} onToggle={closePanel} onUnread={setUnread}
+              onAsk={() => { closePanel(); navigate("/home"); }} />
+          </div>
+        </>}
         {isMobile && <BottomNav />}
       </Content>
     </Layout>
@@ -265,11 +306,13 @@ function AppLayout() {
 }
 
 function AppRoutes() {
+  const isMobile = useIsMobile();
   return (
     <Routes>
       <Route path="/login" element={<LoginPage />} />
       <Route path="/register" element={<RegisterPage />} />
-      <Route path="/settings" element={<RequireAuth><SettingsPage /></RequireAuth>} />
+      {isMobile && <Route path="/settings" element={<RequireAuth><SettingsPage /></RequireAuth>} />}
+      {isMobile && <Route path="/user" element={<RequireAuth><UserCenterPage /></RequireAuth>} />}
       <Route path="/*" element={<RequireAuth><AppLayout /></RequireAuth>} />
     </Routes>
   );
@@ -283,6 +326,7 @@ function RequireAuth({ children }: { children: React.ReactNode }) {
 }
 
 function ThemedApp() {
+  const { user } = useAuth();
   const { isDark } = useTheme();
   return (
     <ConfigProvider
@@ -292,7 +336,7 @@ function ThemedApp() {
       }}
       locale={zhCN}
     >
-      <AntApp>
+      <AntApp key={user?.id ?? "guest"}>
         <ChatProvider>
           <AppRoutes />
         </ChatProvider>

@@ -7,6 +7,7 @@ pollInFlight idea; Python reimplementation).
 """
 
 import asyncio
+from collections import Counter
 import time
 import uuid
 from typing import Dict, List, Optional, Set, Tuple
@@ -36,7 +37,7 @@ class QuotePoller:
         self._task: Optional[asyncio.Task] = None
         self._queues: Dict[str, asyncio.Queue] = {}
         self._intervals: Dict[str, int] = {}
-        self._codes: Set[str] = set()
+        self._codes: Counter[str] = Counter()
         self._cache: Dict[str, dict] = {}
         self._in_flight = False
 
@@ -73,7 +74,9 @@ class QuotePoller:
 
     def unregister_codes(self, codes: List[str]) -> None:
         for c in codes:
-            self._codes.discard(c)
+            self._codes[c] -= 1
+            if self._codes[c] <= 0:
+                del self._codes[c]
 
     def set_interval(self, seconds: int) -> None:
         self._interval = max(3, min(60, int(seconds)))
@@ -112,8 +115,8 @@ class QuotePoller:
             if not codes:
                 return
             quotes = await asyncio.to_thread(get_batch_quotes, list(codes))
+            self._cache = quotes
             if quotes:
-                self._cache.update(quotes)
                 self._publish(self.snapshot())
         finally:
             self._in_flight = False
@@ -122,8 +125,9 @@ class QuotePoller:
         try:
             db = SessionLocal()
             try:
-                rows = db.query(WatchlistItem.code).all()
-                return [r[0] for r in rows]
+                rows = db.query(WatchlistItem.market, WatchlistItem.code).filter(
+                    WatchlistItem.is_active.is_(True), WatchlistItem.user_id.isnot(None)).all()
+                return [f"{market}:{code}" for market, code in rows]
             finally:
                 db.close()
         except Exception:

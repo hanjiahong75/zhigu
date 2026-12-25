@@ -1,4 +1,4 @@
-﻿# Python
+# Python
 __pycache__/
 *.py[cod]
 .venv/
@@ -9,13 +9,12 @@ __pycache__/
 *.env
 
 # Database
-backend/data/zhigu.db
-backend/data/uploads/
-data/zhigu.db
-data/uploads/
-backend/chroma_db/*.sqlite3
-backend/chroma_db/*.sqlite
-backend/chroma_db/*.db
+/backend/data/
+/data/
+/backend/chroma_db/
+*.db-wal
+*.db-shm
+*.db-journal
 concepts.db
 
 # IDE
@@ -27,9 +26,6 @@ concepts.db
 node_modules/
 frontend/dist/
 .vite/
-
-# Dependency lockfiles for subprojects (root lockfile keeps deps)
-miniprogram/package-lock.json
 
 # Logs
 backend/logs/
@@ -43,24 +39,16 @@ fe_out.txt
 .DS_Store
 Thumbs.db
 
-# OpenClaw
-.openclaw/
-
-# Miniprogram (Taro)
-miniprogram/node_modules/
-miniprogram/dist/
-miniprogram/.swc/
-miniprogram/.temp/
-
 # Video / cert / demo artifacts
 frontend/*.webm
 frontend/cert/
 frontend/demo-script.cjs
-project.private.config.json
 
 # Reports / notes
 *.md
 *.txt
+!backend/app/prompts/*.md
+!backend/requirements.txt
 
 # Local document build artifacts (report/deck rendering, not source)
 _docx_build/
@@ -69,6 +57,11 @@ _deck_out/
 _recon/
 _开题报告渲染/
 .codex-finalizer/
+.cleanup-scan/
+.dsh-debug/
+.tmp_deck/
+.tmp_proposal/
+求职材料/
 
 # Office lock files and local thesis documents
 ~$*

@@ -1,0 +1,40 @@
+.entry-stage.has-recent { padding-block: 36px 7vh; }
+.has-recent .entry-wave { width: min(74%, 290px); }
+.has-recent .research-entry h1 { font-size: clamp(26px, 3.2vw, 45px); margin-bottom: 28px; }
+.recent-research { margin: 44px 10px 0; container-type: inline-size; }
+.has-recent .stock-options > p, .has-recent .stock-options > .entry-alternative { margin-top: 4px; }
+.recent-groups { display: flex; gap: 48px; text-align: left; }
+.recent-groups section { flex: 1; min-width: 0; }
+.recent-groups h2 {
+  display: flex; align-items: center; gap: 7px; margin: 0 10px 8px;
+  font-size: 13px; font-weight: 500; color: var(--text-muted);
+}
+.recent-groups h2 .anticon { font-size: 15px; }
+.recent-groups .recent-item {
+  display: flex; align-items: center; gap: 10px; width: 100%; text-align: left;
+  min-height: 42px; padding: 8px 10px; border-radius: 10px; text-decoration: none;
+  font-variant-numeric: tabular-nums; font-size: 12px; color: var(--text-muted);
+}
+.recent-item strong {
+  white-space: nowrap; text-overflow: ellipsis; overflow: hidden; margin-right: auto;
+  font-size: 15px; color: var(--text-primary); font-weight: 550;
+}
+.recent-item span, .recent-item time { flex-shrink: 0; }
+.recent-item .anticon { font-size: 10px; }
+.recent-item:hover, .recent-item:focus-visible { background: var(--bg-sidebar); }
+.recent-item:hover strong, .recent-item:hover .anticon { color: var(--desk-accent); }
+.research-entry .recent-more, .research-entry .recent-retry {
+  font-size: 13px; color: var(--desk-accent); padding: 6px 12px; margin-top: 8px;
+}
+.research-entry .recent-retry { margin-top: 42px; color: var(--text-muted); }
+@container (max-width: 550px) {
+  .recent-groups { flex-direction: column; gap: 18px; }
+  .recent-groups .recent-item { min-height: 38px; }
+  .recent-groups h2 { margin-bottom: 4px; }
+}
+@media (max-height: 740px), (max-width: 767.98px) {
+  .entry-stage.has-recent { padding-block: 20px; }
+  .has-recent .entry-wave { width: min(64%, 210px); }
+  .has-recent .research-entry h1 { margin-bottom: 20px; }
+  .recent-research { margin-inline: 0; }
+}

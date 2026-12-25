@@ -1,14 +1,17 @@
-﻿import { useState, useEffect, useRef } from "react";
-import { Modal, Descriptions, Tag, Typography, Button, message, Skeleton, Row, Col, Statistic } from "antd";
+import { useState, useEffect, useRef } from "react";
+import { Modal, Descriptions, Tag, Typography, Button, App, Skeleton, Row, Col, Statistic } from "antd";
 import { PlusOutlined, CheckOutlined, ArrowUpOutlined, ArrowDownOutlined, RobotOutlined } from "@ant-design/icons";
 import { getStockQuote, getKlineData, getIndicators, addToWatchlist, getWatchlist, removeFromWatchlist } from "../api/client";
 import { useTheme } from "../api/ThemeContext";
+import { useQuoteStream } from "../api/useQuoteStream";
 import KlineChart from "./KlineChart";
+import StockResearch from "./StockResearch";
 import type { StockQuote, KlineItem } from "../types";
 
 const { Text, Title } = Typography;
 
 interface Props {
+  inline?: boolean;
   open: boolean;
   stockCode: string;
   stockName: string;
@@ -17,52 +20,67 @@ interface Props {
   onAskAI: (code: string, name: string) => void;
 }
 
-export default function StockDetailModal({ open, stockCode, stockName, market, onClose, onAskAI }: Props) {
-  const [quote, setQuote] = useState<StockQuote | null>(null);
+export default function StockDetailModal({ inline, open, stockCode, stockName, market, onClose, onAskAI }: Props) {
+  const [snapshot, setQuote] = useState<StockQuote | null>(null);
+  const live = useQuoteStream([{ code: stockCode, market }], 10,
+    open && (market === "sh" || market === "sz" || stockCode.startsWith("100.")));
+  const update = live[market + ":" + stockCode];
+  const quote = update && (!snapshot?.as_of || (update.as_of && update.as_of >= snapshot.as_of)) ? update : snapshot;
   const [kline, setKline] = useState<KlineItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [klt, setKlt] = useState("101");
   const [indicators, setIndicators] = useState<any>(null);
   const [inWatchlist, setInWatchlist] = useState(false);
-  const [fetchDays, setFetchDays] = useState(300);
+  const [fetchDays, setFetchDays] = useState(500);
   const loadingMore = useRef(false);
+  const generation = useRef(0);
   const { isDark } = useTheme();
+  const { message } = App.useApp();
+
+  const loadChart = async (days: number) => {
+    const data = await getIndicators(stockCode, market, days, klt).catch(() => null);
+    if (data?.kline?.length) return data;
+    const fallback = await getKlineData(stockCode, market, days, klt);
+    return { kline: fallback.kline || [], indicators: null };
+  };
 
   useEffect(() => {
     if (!open || !stockCode) return;
-    setFetchDays(500);  // Reset on new stock
+    const current = ++generation.current;
+    setFetchDays(500);
     getWatchlist().then((items: any[]) => {
-      setInWatchlist(items.some((i: any) => i.code === stockCode));
+      if (current !== generation.current) return;
+      setInWatchlist(items.some(i => i.code === stockCode && i.market === market));
     }).catch(() => {});
     setLoading(true);
     setError(null);
     Promise.all([
       getStockQuote(stockCode, market),
-      getKlineData(stockCode, market, fetchDays, klt),
-      getIndicators(stockCode, market, fetchDays, klt),
+      loadChart(500).catch(() => null),
     ])
-      .then(([q, k, ind]) => {
+      .then(([q, chart]) => {
+        if (current !== generation.current) return;
         setQuote(q);
-        setKline(k.kline || []);
-        setIndicators(ind.indicators || null);
+        setKline(chart?.kline || []);
+        setIndicators(chart?.indicators || null);
       })
-      .catch((e) => setError(e.message || "加载失败"))
-      .finally(() => setLoading(false));
+      .catch(() => { if (current === generation.current) setError("行情暂时不可用，请稍后重试"); })
+      .finally(() => { if (current === generation.current) setLoading(false); });
+    return () => { generation.current++; };
   }, [open, stockCode, market, klt]);
 
   const handleLoadMore = async () => {
     if (loadingMore.current) return;
+    const current = generation.current;
     loadingMore.current = true;
     const newDays = fetchDays + 300;
     setFetchDays(newDays);
     try {
-      const [k, ind] = await Promise.all([
-        getKlineData(stockCode, market, newDays, klt),
-        getIndicators(stockCode, market, newDays, klt),
-      ]);
-      setKline(k.kline || []);
-      setIndicators(ind.indicators || null);
+      const chart = await loadChart(newDays);
+      if (current !== generation.current || chart.kline.length <= kline.length) return;
+      setKline(chart.kline);
+      setIndicators(chart.indicators);
     } catch { /* ignore */ }
     finally { loadingMore.current = false; }
   };
@@ -70,7 +88,7 @@ export default function StockDetailModal({ open, stockCode, stockName, market, o
   const handleToggleWatchlist = async () => {
     if (inWatchlist) {
       try {
-        await removeFromWatchlist(stockCode);
+        await removeFromWatchlist(stockCode, market);
         setInWatchlist(false);
         message.success("已从自选移除");
       } catch { message.error("移除失败"); }
@@ -79,23 +97,18 @@ export default function StockDetailModal({ open, stockCode, stockName, market, o
         await addToWatchlist(stockCode, stockName, market);
         setInWatchlist(true);
         message.success(`已添加 ${stockName}`);
-      } catch { message.error("添加失败"); }
+      } catch (e) { message.error(e instanceof Error ? e.message : "添加失败"); }
     }
   };
 
   const isUp = quote ? quote.change_pct >= 0 : true;
 
-  const handlePeriodChange = async (newKlt: string) => {
-    setKlt(newKlt);
-    try {
-      const [k, ind] = await Promise.all([
-        getKlineData(stockCode, market, fetchDays, newKlt),
-        getIndicators(stockCode, market, fetchDays, newKlt),
-      ]);
-      setKline(k.kline || []);
-      setIndicators(ind.indicators || null);
-    } catch { /* ignore */ }
-  };
+  if (inline) {
+    return <StockResearch code={stockCode} name={stockName} market={market} quote={quote}
+      indicators={indicators} kline={kline} period={klt} busy={loading} error={error}
+      onBack={onClose} onPeriod={setKlt} onMore={handleLoadMore}
+      saved={inWatchlist} onSave={handleToggleWatchlist} />;
+  }
 
   return (
     <Modal
@@ -128,29 +141,29 @@ export default function StockDetailModal({ open, stockCode, stockName, market, o
           <div style={{ marginBottom: 16, display: "flex", alignItems: "center", gap: 8 }}>
             <Text style={{ fontSize: 14, color: isUp ? "#ef4444" : "#22c55e" }}>
               {isUp ? <ArrowUpOutlined /> : <ArrowDownOutlined />}
-              {isUp ? "+" : ""}{quote.change_amount.toFixed(2)} ({isUp ? "+" : ""}{quote.change_pct}%)
+              {quote.change_amount != null && (isUp ? "+" : "") + quote.change_amount.toFixed(2)} ({isUp ? "+" : ""}{quote.change_pct}%)
             </Text>
           </div>
 
           {/* Key stats */}
           <Row gutter={[8, 8]} style={{ marginBottom: 16 }}>
             <Col span={8}>
-              <Statistic title="开盘" value={quote.open} precision={2} valueStyle={{ fontSize: 13 }} />
+              <Statistic title="开盘" value={quote.open ?? "—"} precision={2} valueStyle={{ fontSize: 13 }} />
             </Col>
             <Col span={8}>
-              <Statistic title="最高" value={quote.high} precision={2} valueStyle={{ fontSize: 13, color: "#ef4444" }} />
+              <Statistic title="最高" value={quote.high ?? "—"} precision={2} valueStyle={{ fontSize: 13, color: "#ef4444" }} />
             </Col>
             <Col span={8}>
-              <Statistic title="最低" value={quote.low} precision={2} valueStyle={{ fontSize: 13, color: "#22c55e" }} />
+              <Statistic title="最低" value={quote.low ?? "—"} precision={2} valueStyle={{ fontSize: 13, color: "#22c55e" }} />
             </Col>
             <Col span={8}>
-              <Statistic title="昨收" value={quote.pre_close} precision={2} valueStyle={{ fontSize: 13 }} />
+              <Statistic title="昨收" value={quote.pre_close ?? "—"} precision={2} valueStyle={{ fontSize: 13 }} />
             </Col>
             <Col span={8}>
-              <Statistic title="成交额" value={quote.amount > 1e8 ? quote.amount / 1e8 : quote.amount} precision={2} suffix={quote.amount > 1e8 ? "亿" : "元"} valueStyle={{ fontSize: 13 }} />
+              <Statistic title="成交额" value={quote.amount == null ? "—" : quote.amount > 1e8 ? quote.amount / 1e8 : quote.amount} precision={2} suffix={quote.amount == null ? "" : quote.amount > 1e8 ? "亿" : "元"} valueStyle={{ fontSize: 13 }} />
             </Col>
             <Col span={8}>
-              <Statistic title="换手率" value={quote.turnover} precision={2} suffix="%" valueStyle={{ fontSize: 13 }} />
+              <Statistic title="换手率" value={quote.turnover ?? "—"} precision={2} suffix={quote.turnover == null ? "" : "%"} valueStyle={{ fontSize: 13 }} />
             </Col>
           </Row>
 
@@ -162,9 +175,11 @@ export default function StockDetailModal({ open, stockCode, stockName, market, o
                 data={kline}
                 stockName={stockName}
                 stockCode={stockCode}
+                market={market}
+                prevClose={quote.pre_close}
                 indicators={indicators}
                 klt={klt}
-                onPeriodChange={handlePeriodChange}
+                onPeriodChange={setKlt}
                 onLoadMore={handleLoadMore}
               />
             </div>

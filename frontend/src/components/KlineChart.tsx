@@ -1,24 +1,29 @@
-﻿import { useEffect, useRef, useState, useCallback } from "react";
+import { useEffect, useRef, useState, useCallback } from "react";
+import { Empty, Skeleton } from "antd";
 import {
   createChart, ColorType, CrosshairMode, LineStyle,
-  type Time,
+  type Time, type MouseEventParams,
 } from "lightweight-charts";
 import type { KlineItem, IndicatorsData } from "../types";
 import { getIntraday, PERIODS } from "../api/client";
 
 interface Props {
+  compact?: boolean;
+  busy?: boolean;
   isDark?: boolean;
   data: KlineItem[];
   stockName: string;
   stockCode: string;
+  market?: string;
   indicators?: IndicatorsData | null;
   klt: string;
   onPeriodChange: (klt: string) => void;
   onLoadMore?: () => void;
-  prevClose?: number;
+  prevClose?: number | null;
 }
 
 const MA_COLORS = ["#ff6b6b", "#ffa726", "#42a5f5", "#ab47bc"];
+const MA_KEYS = ["ma5", "ma10", "ma20", "ma60"] as const;
 const BOLL_COLORS = { upper: "#4fc3f7", mid: "#ffa726", lower: "#4fc3f7" };
 const MACD_COLORS = { dif: "#42a5f5", dea: "#ffa726", up: "#ef444466", down: "#22c55e66" };
 const RSI_COLORS = ["#ef4444", "#f59e0b", "#3b82f6"];
@@ -26,9 +31,11 @@ const RSI_COLORS = ["#ef4444", "#f59e0b", "#3b82f6"];
 interface Visibility { ma: boolean; boll: boolean; volume: boolean; macd: boolean; rsi: boolean; }
 interface TooltipInfo { x: number; y: number; item: KlineItem; changePct: number; prevClose: number; }
 
-interface IntradayBar { time: string; price: number; volume: number; avg_price: number; }
+interface IntradayBar { time: string; price: number; volume: number; avg_price: number | null; source?: string; }
 interface IntradayState {
   bars: IntradayBar[]; date: string; loading: boolean; synthetic?: boolean; error?: string;
+  /** Set when today is a market holiday and the most recent session is shown instead. */
+  fallback_date?: string;
 }
 
 /** Convert date string to Time for lightweight-charts.
@@ -45,11 +52,14 @@ function toTime(dateStr: string): Time {
 
 // dropdownStyle moved inside component
 
-export default function KlineChart({ data, stockName, stockCode, indicators, klt, onPeriodChange, onLoadMore, isDark, prevClose: prevCloseProp }: Props) {
+export default function KlineChart({ data, stockName, stockCode, market, indicators, klt, onPeriodChange, onLoadMore, isDark, prevClose: prevCloseProp, compact, busy }: Props) {
   const mainRef = useRef<HTMLDivElement>(null);
-  const bgColor = isDark ? "#1a1a1a" : "#ffffff";
-  const textColor = isDark ? "#d9d9d9" : "#333333";
-  const gridColor = isDark ? "#333333" : "#f0f0f0";
+  const bgColor = isDark ? (compact ? "#151518" : "#1a1a1a") : "#ffffff";
+  const textColor = compact ? (isDark ? "#adaeb6" : "#666873") : (isDark ? "#d9d9d9" : "#333333");
+  const gridColor = isDark ? (compact ? "#303137" : "#333333") : "#edeff3";
+  const maColors = compact ? ["#e99718", "#3484ee", "#975eee", "#0da7b4"] : MA_COLORS;
+  const up = compact ? (isDark ? "#ff6673" : "#e84554") : "#ef4444";
+  const down = compact ? (isDark ? "#36c69b" : "#0a9e79") : "#22c55e";
   const dropdownStyle: React.CSSProperties = {
     padding: "2px 8px", fontSize: 12, borderRadius: 6, border: "1px solid #d9d9d9",
     background: bgColor, cursor: "pointer", outline: "none", color: textColor,
@@ -66,11 +76,13 @@ export default function KlineChart({ data, stockName, stockCode, indicators, klt
   const onLoadMoreRef = useRef(onLoadMore);
   onLoadMoreRef.current = onLoadMore;
   dataLenRef.current = data.length;
-  const [vis, setVis] = useState<Visibility>({ ma: true, boll: true, volume: true, macd: true, rsi: true });
+  const [vis, setVis] = useState<Visibility>({ ma: true, boll: !compact, volume: true, macd: !compact, rsi: !compact });
   const [tooltip, setTooltip] = useState<TooltipInfo | null>(null);
   const [intraday, setIntraday] = useState<IntradayState | null>(null);
   const [showIntraday, setShowIntraday] = useState(false);
   const [todayIntraday, setTodayIntraday] = useState<IntradayState | null>(null);
+  const [cursor, setCursor] = useState<number | null>(null);
+  const viewport = useRef<{ id: string; from: number; to: number } | null>(null);
 
   const toggle = (key: keyof Visibility) => setVis((v) => ({ ...v, [key]: !v[key] }));
   const btnStyle = (active: boolean, color: string) => ({
@@ -82,36 +94,38 @@ export default function KlineChart({ data, stockName, stockCode, indicators, klt
 
   const isIntraday = (k: string) => ["1","5","15","30","60","120"].includes(k);
 
-  const handleClick = useCallback(async (param: any) => {
-    if (!param.time || !param.point) { setTooltip(null); setIntraday(null); return; }
-    const item = data.find((d: KlineItem) => d.date === param.time);
+  const handleClick = useCallback(async (param: MouseEventParams) => {
+    if (param.logical == null || !param.point) { setTooltip(null); setIntraday(null); return; }
+    const item = data[param.logical];
     if (!item) { setTooltip(null); setIntraday(null); return; }
-    const _idx = data.findIndex((d: KlineItem) => d.date === item.date);
+    const _idx = param.logical;
     const _prevClose = _idx > 0 ? data[_idx - 1].close : item.open;
     const _changePct = _prevClose > 0 ? ((item.close - _prevClose) / _prevClose) * 100 : 0;
-    setTooltip({ x: Math.min(param.point.x + 12, 500), y: Math.max(param.point.y - 10, 60), item, changePct: _changePct, prevClose: _prevClose });
+    const x = Math.max(0, Math.min(param.point.x + 12, (mainRef.current?.clientWidth ?? 700) - 196));
+    setTooltip({ x, y: Math.max(param.point.y - 10, 60), item, changePct: _changePct, prevClose: _prevClose });
 
     // Fetch intraday data for non-intraday klt values
     if (isIntraday(klt)) { setIntraday(null); return; }
     const targetDate = item.date.length > 10 ? item.date.slice(0, 10) : item.date;
     setIntraday({ bars: [], date: targetDate, loading: true });
+    const finish = (result: IntradayState) => setIntraday(current => current?.date === targetDate ? result : current);
     try {
-      const result = await getIntraday(stockCode, targetDate);
+      const result = await getIntraday(stockCode, targetDate, "1", market);
       if (result.bars && result.bars.length > 0) {
-        setIntraday({ bars: result.bars, date: targetDate, loading: false, synthetic: result.synthetic });
+        finish({ bars: result.bars, date: targetDate, loading: false, synthetic: result.synthetic });
       } else {
-        setIntraday({ bars: [], date: targetDate, loading: false, error: "该日无分时数据" });
+        finish({ bars: [], date: targetDate, loading: false, error: "该日无分时数据" });
       }
     } catch (e: any) {
-      setIntraday({ bars: [], date: targetDate, loading: false, error: e.message || "加载失败" });
+      finish({ bars: [], date: targetDate, loading: false, error: e.message || "加载失败" });
     }
-  }, [data, stockCode, klt]);
+  }, [data, stockCode, market, klt]);
 
   const fetchTodayIntraday = useCallback(async () => {
-    const today = new Date().toISOString().slice(0, 10);
-    setTodayIntraday((prev: IntradayState | null) => prev ? { ...prev, loading: true } : { bars: [], date: today, loading: true });
+    const today = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+    setTodayIntraday(prev => prev?.bars.length ? prev : { bars: [], date: today, loading: true });
     try {
-      const result = await getIntraday(stockCode, today, "1");
+      const result = await getIntraday(stockCode, "", "1", market);
       if (result.bars && result.bars.length > 0) {
         setTodayIntraday({ bars: result.bars, date: result.date || today, loading: false, synthetic: result.synthetic, fallback_date: result.fallback_date || "" });
       } else {
@@ -120,10 +134,13 @@ export default function KlineChart({ data, stockName, stockCode, indicators, klt
     } catch (e: any) {
       setTodayIntraday({ bars: [], date: today, loading: false, error: e.message || "加载失败" });
     }
-  }, [stockCode]);
+  }, [stockCode, market]);
 
   // Auto-refresh intraday during trading hours (UTC+8: 9:30-11:30, 13:00-15:00)
   useEffect(() => {
+    setTooltip(null);
+    setIntraday(null);
+    setCursor(null);
     if (!showIntraday) return;
     fetchTodayIntraday();
     const timer = setInterval(() => {
@@ -133,7 +150,14 @@ export default function KlineChart({ data, stockName, stockCode, indicators, klt
       if (isTrading) fetchTodayIntraday();
     }, 30000);
     return () => clearInterval(timer);
-  }, [showIntraday, fetchTodayIntraday]);
+  }, [showIntraday, fetchTodayIntraday, klt]);
+
+  // Identifies the rendered dataset by its boundaries, not just its length, so a refresh
+  // that brings a new trading day rebuilds the chart instead of leaving a stale candle
+  // stranded on the right edge.
+  const dataSig = data.length === 0
+    ? "empty"
+    : `${data[0].date}|${data[data.length - 1].date}|${data.length}`;
 
   const mainH = isIntraday(klt) ? 400 : 300;
   const subH = 100;
@@ -143,34 +167,41 @@ export default function KlineChart({ data, stockName, stockCode, indicators, klt
     chartsRef.current.forEach((c) => c.remove());
     chartsRef.current = [];
 
+    const viewId = [market, stockCode, klt, data[data.length - 1].date].join(":");
+    const grid = { vertLines: { visible: !compact, color: gridColor }, horzLines: { color: gridColor } };
+    const leftScale = { visible: true, borderVisible: !compact, borderColor: "#e8e8e8", minimumWidth: compact ? 64 : 0, entireTextOnly: !!compact };
     const mainChart = createChart(mainRef.current, {
       layout: { background: { type: ColorType.Solid, color: bgColor }, textColor },
-      width: mainRef.current.clientWidth, height: mainH,
-      grid: { vertLines: { color: gridColor }, horzLines: { color: gridColor } },
+      width: mainRef.current.clientWidth, height: mainRef.current.clientHeight || mainH,
+      grid,
       crosshair: { mode: CrosshairMode.Normal },
       timeScale: {
-        borderColor: "#e8e8e8",
+        borderColor: compact ? gridColor : "#e8e8e8",
         timeVisible: isIntraday(klt),
-        barSpacing: isIntraday(klt) ? 3 : undefined,
-        rightOffset: 0,
+        secondsVisible: false,
+        fixLeftEdge: !!compact,
+        barSpacing: compact ? 12 : isIntraday(klt) ? 3 : undefined,
+        rightOffset: compact ? 2 : 0,
       },
-      leftPriceScale: { visible: true, borderColor: "#e8e8e8" },
+      leftPriceScale: { ...leftScale, scaleMargins: { top: .08, bottom: compact && vis.volume ? .21 : .1 } },
       rightPriceScale: { visible: false },
     });
 
     mainChart.subscribeClick(handleClick);
+    if (compact) mainChart.subscribeCrosshairMove(({ logical, time }) => setCursor(time ? logical ?? null : null));
 
     const candleSeries = mainChart.addCandlestickSeries({
-      upColor: "#ef4444", downColor: "#22c55e",
-      borderDownColor: "#22c55e", borderUpColor: "#ef4444",
-      wickDownColor: "#22c55e", wickUpColor: "#ef4444",
+      upColor: up, downColor: down, borderDownColor: down, borderUpColor: up,
+      wickDownColor: down, wickUpColor: up,
       priceScaleId: "left",
     });
     candleSeries.setData(data.map((d: KlineItem) => ({
       time: toTime(d.date),
       open: d.open, high: d.high, low: d.low, close: d.close,
     })));
+    candleSeriesRef.current = candleSeries;
 
+    volumeSeriesRef.current = null;
     if (vis.volume) {
       const volSeries = mainChart.addHistogramSeries({
         color: "#d1d5db", priceFormat: { type: "volume" }, priceScaleId: "volume",
@@ -179,15 +210,16 @@ export default function KlineChart({ data, stockName, stockCode, indicators, klt
       mainChart.priceScale("volume").applyOptions({ scaleMargins: { top: 0.85, bottom: 0 } });
       volSeries.setData(data.map((d: KlineItem) => ({
         time: toTime(d.date), value: d.volume,
-        color: d.close >= d.open ? "rgba(239,68,68,0.35)" : "rgba(34,197,94,0.35)",
+        color: (d.close >= d.open ? up : down) + "60",
       })));
+      volumeSeriesRef.current = volSeries;
     }
 
     if (vis.ma && indicators?.ma && !isIntraday(klt)) {
-      (["ma5","ma10","ma20","ma60"] as const).forEach((key, idx) => {
+      MA_KEYS.forEach((key, idx) => {
         const vals = indicators.ma[key]; if (!vals) return;
         const ld = data.map((d: KlineItem, i: number) => vals[i] != null ? { time: toTime(d.date), value: vals[i]! } : null).filter(Boolean) as any[];
-        if (ld.length > 0) { const s = mainChart.addLineSeries({ color: MA_COLORS[idx], lineWidth: 1, priceLineVisible: false, lastValueVisible: false, priceScaleId: "left" }); s.setData(ld); }
+        if (ld.length > 0) { const s = mainChart.addLineSeries({ color: maColors[idx], lineWidth: 1, priceLineVisible: false, lastValueVisible: false, priceScaleId: "left" }); s.setData(ld); }
       });
     }
 
@@ -208,10 +240,10 @@ export default function KlineChart({ data, stockName, stockCode, indicators, klt
       macdChart = createChart(macdRef.current, {
         layout: { background: { type: ColorType.Solid, color: bgColor }, textColor },
         width: macdRef.current.clientWidth, height: subH,
-        grid: { vertLines: { color: gridColor }, horzLines: { color: gridColor } },
+        grid,
         crosshair: { mode: CrosshairMode.Normal },
         timeScale: { borderColor: "#e8e8e8", visible: false },
-        leftPriceScale: { visible: true, borderColor: "#e8e8e8" },
+        leftPriceScale: leftScale,
         rightPriceScale: { visible: false },
       });
       if (indicators?.macd) {
@@ -231,10 +263,10 @@ export default function KlineChart({ data, stockName, stockCode, indicators, klt
       rsiChart = createChart(rsiRef.current, {
         layout: { background: { type: ColorType.Solid, color: bgColor }, textColor },
         width: rsiRef.current.clientWidth, height: subH,
-        grid: { vertLines: { color: gridColor }, horzLines: { color: gridColor } },
+        grid,
         crosshair: { mode: CrosshairMode.Normal },
         timeScale: { borderColor: "#e8e8e8", timeVisible: true },
-        leftPriceScale: { visible: true, borderColor: "#e8e8e8" },
+        leftPriceScale: leftScale,
         rightPriceScale: { visible: false },
       });
       if (indicators?.rsi) {
@@ -262,7 +294,7 @@ export default function KlineChart({ data, stockName, stockCode, indicators, klt
       const to = range.to;
       const atRightEdge = typeof to === "number" && to > maxIndex + 0.001;
       const atLeftEdge = typeof from === "number" && from < -0.001;
-      if (atRightEdge || atLeftEdge) {
+      if (!compact && (atRightEdge || atLeftEdge)) {
         // At either edge: revert to the last valid range (no zoom, no drift).
         mainChart.timeScale().setVisibleLogicalRange(lastRangeRef);
         return;
@@ -283,9 +315,15 @@ export default function KlineChart({ data, stockName, stockCode, indicators, klt
         setTimeout(() => { loadMoreCooldown = false; }, 1500);
       }
     });
-    // Show only last 50 bars by default, user can scroll left for more
+    // Offsets from the newest bar survive prepending history, overlay and theme changes.
     const totalBars = data.length;
-    if (totalBars > 40) {
+    if (compact && viewport.current?.id === viewId) {
+      const { from, to } = viewport.current;
+      mainChart.timeScale().setVisibleLogicalRange({ from: totalBars + from, to: totalBars + to });
+    } else if (compact) {
+      const count = Math.max(32, Math.min(90, Math.floor(mainRef.current.clientWidth / 13)));
+      mainChart.timeScale().setVisibleLogicalRange({ from: Math.max(0, totalBars - count), to: totalBars + 1 });
+    } else if (totalBars > 40) {
       mainChart.timeScale().setVisibleLogicalRange({ from: totalBars - 40, to: totalBars - 1 });
     } else {
       mainChart.timeScale().fitContent();
@@ -295,7 +333,7 @@ export default function KlineChart({ data, stockName, stockCode, indicators, klt
       for (const entry of entries) {
         const w = entry.contentRect.width;
         if (w > 0) {
-          mainChart.applyOptions({ width: w });
+          mainChart.resize(w, compact ? entry.contentRect.height : mainH);
           subCharts.forEach((c) => c.applyOptions({ width: w }));
         }
       }
@@ -303,46 +341,95 @@ export default function KlineChart({ data, stockName, stockCode, indicators, klt
     if (mainRef.current) ro.observe(mainRef.current);
     return () => {
       ro.disconnect();
+      const range = mainChart.timeScale().getVisibleLogicalRange();
+      if (compact && range) viewport.current = { id: viewId, from: range.from - totalBars, to: range.to - totalBars };
       chartsRef.current.forEach((c) => c.remove());
       chartsRef.current = [];
+      mainChartRef.current = null;
+      candleSeriesRef.current = null;
+      volumeSeriesRef.current = null;
     };
-  }, [data.length === 0 ? 'empty' : klt, vis, isDark, showIntraday]);  // recreate on klt/vis/dark/intraday toggle, NOT on data change
+  }, [dataSig, klt, vis, isDark, showIntraday]);  // recreate on klt/vis/dark/intraday toggle or a new dataset
 
-  // Update chart data in-place when data prop changes (loadMore)
+  // Update chart data in-place when the bars change without moving the dataset boundaries
+  // (e.g. today's close ticks, or older bars get appended).
   useEffect(() => {
-    if (!mainChartRef.current || !candleSeriesRef.current) return;
-    const candleData = data.map((d: KlineItem) => ({
+    const candleSeries = candleSeriesRef.current;
+    if (!mainChartRef.current || !candleSeries) return;
+    const lastDate = data.length ? data[data.length - 1].date : "";
+
+    candleSeries.setData(data.map((d: KlineItem) => ({
       time: toTime(d.date),
       open: d.open, high: d.high, low: d.low, close: d.close,
-    }));
-    candleSeriesRef.current.setData(candleData);
+    })));
 
-    const volData = data.map((d: KlineItem, i: number) => {
-      const prevClose = i > 0 ? data[i - 1].close : d.open;
-      return {
+    const volSeries = volumeSeriesRef.current;
+    if (volSeries) {
+      volSeries.setData(data.map((d: KlineItem) => ({
         time: toTime(d.date),
         value: d.volume,
-        color: d.close >= prevClose ? "rgba(239,68,68,0.4)" : "rgba(34,197,94,0.4)",
-      };
-    });
-    volumeSeriesRef.current.setData(volData);
+        color: (d.close >= d.open ? up : down) + "60",
+      })));
+    }
+
+    // A newer trading day just arrived: re-anchor on the newest bar so the right-most
+    // candle keeps matching the live quote.
+    const prevLast = prevDataRef.current[prevDataRef.current.length - 1]?.date;
+    if (!compact && lastDate && lastDate !== prevLast) {
+      const total = data.length;
+      if (total > 40) mainChartRef.current.timeScale().setVisibleLogicalRange({ from: total - 40, to: total - 1 });
+      else mainChartRef.current.timeScale().fitContent();
+    }
 
     prevDataRef.current = data;
   }, [data]);
 
-  if (data.length === 0) {
+  if (!compact && data.length === 0) {
     return <div style={{ height: 300, display: "flex", alignItems: "center", justifyContent: "center", background: bgColor, borderRadius: 8, color: textColor, marginBottom: 16 }}>暂无K线数据</div>;
   }
 
   const item = tooltip?.item;
   const changePct = tooltip?.changePct ?? 0;
   const prevClose = tooltip?.prevClose ?? (item?.open ?? 1);
+  const primaryPeriods = ["101", "102", "103"];
+  const latest = data[data.length - 1];
+  const minute = todayIntraday?.bars[todayIntraday.bars.length - 1];
+  const caption = showIntraday
+    ? minute && [minute.source, "分时截至 " + minute.time].filter(Boolean).join(" · ")
+    : latest && [latest.source, PERIODS[klt] + (isIntraday(klt) ? " 周期结束 " : " 截至 ") + latest.date].filter(Boolean).join(" · ");
+  const chartBorder = compact ? "none" : "1px solid #f0f0f0";
+  const available = {
+    ma: !!indicators?.ma && !isIntraday(klt), boll: !!indicators?.bollinger && !isIntraday(klt),
+    volume: true, macd: !!indicators?.macd && !isIntraday(klt), rsi: !!indicators?.rsi && !isIntraday(klt),
+  };
+  const barIndex = cursor != null && data[cursor] ? cursor : data.length - 1;
+  const bar = data[barIndex];
+  const extraPeriod = showIntraday || primaryPeriods.includes(klt) ? "" : klt;
 
   return (
     <div style={{ marginBottom: 16, position: "relative" }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 8, flexWrap: "wrap" }}>
+      {compact && caption && <div className="chart-caption">{caption}</div>}
+      {compact ? <div className="chart-tools">
+        <div className="chart-periods" role="group" aria-label="行情周期">
+          <button type="button" aria-pressed={showIntraday} onClick={() => setShowIntraday(true)}>分时</button>
+          {primaryPeriods.map(key => <button type="button" key={key} aria-pressed={!showIntraday && key === klt}
+            onClick={() => { setShowIntraday(false); onPeriodChange(key); }}>{PERIODS[key]}</button>)}
+          <select aria-label="更多 K 线周期" value={extraPeriod} className={extraPeriod ? "active" : ""}
+            onChange={e => { setShowIntraday(false); onPeriodChange(e.target.value); }}>
+            <option value="" disabled>更多</option>
+            {Object.entries(PERIODS).filter(([key]) => !primaryPeriods.includes(key)).map(([key, label]) =>
+              <option key={key} value={key}>{label}</option>)}
+          </select>
+        </div>
+        {!showIntraday && <div role="group" aria-label="图表指标">
+          {(["ma", "boll", "volume", "macd", "rsi"] as const).map(key =>
+            <button type="button" key={key} aria-pressed={available[key] && vis[key]} disabled={!available[key]}
+              onClick={() => toggle(key)}>{key === "volume" ? "成交量" : key.toUpperCase()}</button>)}
+        </div>}
+      </div> : <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 8, flexWrap: "wrap" }}>
         <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>{stockName} - {showIntraday ? "分时图" : "K线图"}</h3>
         <select
+          aria-label="K 线周期"
           value={klt}
           onChange={(e) => onPeriodChange(e.target.value)}
           style={dropdownStyle}
@@ -365,33 +452,51 @@ export default function KlineChart({ data, stockName, stockCode, indicators, klt
             </>
           )}
         </div>
-      </div>
+      </div>}
+
+      {compact && !showIntraday && bar && <div className="chart-legend">
+        <div>
+          <b>{bar.date}</b>
+          <span>开 <b>{bar.open.toFixed(2)}</b></span>
+          <span>高 <b>{bar.high.toFixed(2)}</b></span>
+          <span>低 <b>{bar.low.toFixed(2)}</b></span>
+          <span>收 <b>{bar.close.toFixed(2)}</b></span>
+        </div>
+        {vis.ma && available.ma && <div>{MA_KEYS.map((key, i) =>
+          <span key={key}><i style={{ background: maColors[i] }} />{key.toUpperCase()}
+            <b>{indicators?.ma[key]?.[barIndex]?.toFixed(2) ?? "—"}</b>
+          </span>)}</div>}
+      </div>}
 
       {showIntraday ? (
-        <div style={{ borderRadius: 8, overflow: "hidden", border: "1px solid #f0f0f0" }}>
+        <div className={compact ? "chart-intraday" : undefined} style={{ borderRadius: 8, overflow: "hidden", border: chartBorder }}>
           {todayIntraday?.loading ? (
-            <div style={{ height: 400, display: "flex", alignItems: "center", justifyContent: "center", color: "#bbb" }}>加载中...</div>
+            <div className={compact ? "study-plot" : undefined} style={{ height: compact ? undefined : 260, display: "grid", placeItems: "center", color: textColor }}>正在加载分时…</div>
           ) : todayIntraday?.error ? (
             <div style={{ height: 100, display: "flex", alignItems: "center", justifyContent: "center", color: "#bbb" }}>{todayIntraday.error}</div>
           ) : todayIntraday?.bars && todayIntraday.bars.length > 0 ? (
             <>
               {todayIntraday.fallback_date && (
                 <div style={{ padding: "4px 12px", background: "#fff7e6", borderBottom: "1px solid #ffd591", fontSize: 12, color: "#ad6800", textAlign: "center" }}>
-                  今日休市，显示最近交易日 <b>{todayIntraday.fallback_date}</b> 分时图
+                  暂无今日分时，显示最近可用交易日 <b>{todayIntraday.fallback_date}</b>
                 </div>
               )}
-              <IntradayLineChart bars={todayIntraday.bars} prevClose={prevCloseProp ?? 0} isDark={isDark} />
+              <IntradayLineChart bars={todayIntraday.bars} prevClose={prevCloseProp ?? 0} isDark={isDark} compact={compact} />
             </>
           ) : (
             <div style={{ height: 100, display: "flex", alignItems: "center", justifyContent: "center", color: "#bbb" }}>暂无数据</div>
           )}
         </div>
+      ) : !bar ? (
+        <div className="study-plot chart-placeholder">
+          {busy ? <Skeleton active paragraph={{ rows: 5 }} /> : <Empty description="该周期暂无行情，可切换其他周期" />}
+        </div>
       ) : (
-        <div style={{ borderRadius: 8, overflow: "hidden", border: "1px solid #f0f0f0", position: "relative" }}>
-          <div ref={mainRef} style={{ minHeight: mainH }} />
+        <div style={{ borderRadius: 8, overflow: "hidden", border: chartBorder, position: "relative" }}>
+          <div ref={mainRef} className={compact ? "study-plot" : undefined} style={compact ? undefined : { minHeight: mainH }} />
           <div style={{ position: "relative" }}>
-            <div ref={macdRef} style={{ height: vis.macd ? subH : 0, overflow: "hidden" }} />
-            {vis.macd && (
+            <div ref={macdRef} style={{ height: vis.macd && (!compact || available.macd) ? subH : 0, overflow: "hidden" }} />
+            {vis.macd && (!compact || available.macd) && (
               <div className="pane-label">
                 <span className="pane-label-title">MACD</span>
                 <span className="pane-label-dot" style={{ background: MACD_COLORS.dif }} />
@@ -402,8 +507,8 @@ export default function KlineChart({ data, stockName, stockCode, indicators, klt
             )}
           </div>
           <div style={{ position: "relative" }}>
-            <div ref={rsiRef} style={{ height: vis.rsi ? subH : 0, overflow: "hidden" }} />
-            {vis.rsi && (
+            <div ref={rsiRef} style={{ height: vis.rsi && (!compact || available.rsi) ? subH : 0, overflow: "hidden" }} />
+            {vis.rsi && (!compact || available.rsi) && (
               <div className="pane-label">
                 <span className="pane-label-title">RSI</span>
                 {["6", "14", "24"].map((p, i) => (
@@ -426,8 +531,8 @@ export default function KlineChart({ data, stockName, stockCode, indicators, klt
           fontSize: 12, lineHeight: "20px", zIndex: 100, minWidth: 160,
         }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
-            <span style={{ fontWeight: 600, fontSize: 13, color: "#333" }}>
-              {item.date.length > 10 ? item.date : item.date}
+            <span style={{ fontWeight: 600, fontSize: 13, color: textColor }}>
+              {item.date}
             </span>
             <span
               onClick={() => { setTooltip(null); setIntraday(null); }}
@@ -441,7 +546,7 @@ export default function KlineChart({ data, stockName, stockCode, indicators, klt
           <div>收盘: <b>{item.close.toFixed(2)}</b></div>
           <div>涨幅: <b style={{ color: changePct >= 0 ? "#ef4444" : "#22c55e" }}>{changePct >= 0 ? "+" : ""}{changePct.toFixed(2)}%</b></div>
           <div>成交量: <b>{(item.volume / 10000).toFixed(0)}万手</b></div>
-          <div>成交额: <b>{(item.amount / 1e8).toFixed(2)}亿</b></div>
+          <div>成交额: <b>{item.amount == null ? "—" : (item.amount / 1e8).toFixed(2) + "亿"}</b></div>
         </div>
       )}
 
@@ -475,23 +580,24 @@ export default function KlineChart({ data, stockName, stockCode, indicators, klt
   );
 }
 
-function IntradayLineChart({ bars, prevClose, isDark }: { bars: IntradayBar[]; prevClose: number; isDark?: boolean }) {
+function IntradayLineChart({ bars, prevClose, isDark, compact }: { bars: IntradayBar[]; prevClose: number; isDark?: boolean; compact?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
 
-  const bgColor = isDark ? "#1a1a1a" : "#ffffff";
-  const textColor = isDark ? "#d9d9d9" : "#333333";
+  const bgColor = isDark ? (compact ? "#151518" : "#1a1a1a") : "#ffffff";
+  const textColor = isDark ? "#adaeb6" : "#666873";
+  const gridColor = isDark ? "#303137" : "#edeff3";
 
   useEffect(() => {
     if (!ref.current || bars.length === 0) return;
     try {
     const chart = createChart(ref.current, {
       layout: { background: { type: ColorType.Solid, color: bgColor }, textColor },
-      width: ref.current.clientWidth, height: 260,
-      grid: { vertLines: { visible: false }, horzLines: { color: "#f0f0f0" } },
+      width: ref.current.clientWidth, height: ref.current.clientHeight || 260,
+      grid: { vertLines: { visible: false }, horzLines: { color: gridColor } },
       crosshair: { mode: CrosshairMode.Normal },
-      timeScale: { borderColor: "#e8e8e8", timeVisible: true, barSpacing: bars.length > 50 ? 2 : 4 },
-      leftPriceScale: { visible: true, borderColor: "#e8e8e8" },
-      rightPriceScale: { visible: true, borderColor: "#e8e8e8" },
+      timeScale: { borderColor: gridColor, timeVisible: true, secondsVisible: false, barSpacing: bars.length > 50 ? 2 : 4 },
+      leftPriceScale: { visible: true, borderVisible: !compact, borderColor: gridColor },
+      rightPriceScale: { visible: true, borderVisible: !compact, borderColor: gridColor },
     });
 
     // Convert "YYYY-MM-DD HH:MM" string to Unix timestamp (seconds) for lightweight-charts intraday
@@ -526,7 +632,7 @@ function IntradayLineChart({ bars, prevClose, isDark }: { bars: IntradayBar[]; p
     });
     areaSeries.setData(priceData);
 
-    if (refPrice > 0) {
+    if (refPrice > 0 && bars.length > 1) {
       const refLine = chart.addLineSeries({
         color: "#ffa726", lineWidth: 1, lineStyle: LineStyle.Dashed,
         priceLineVisible: false, lastValueVisible: false, priceScaleId: "left",
@@ -563,13 +669,14 @@ function IntradayLineChart({ bars, prevClose, isDark }: { bars: IntradayBar[]; p
     })));
 
     chart.timeScale().fitContent();
-    const ro = new ResizeObserver(() => {
-      const el = ref.current; if (el) requestAnimationFrame(() => chart.applyOptions({ width: el.clientWidth }));
+    const ro = new ResizeObserver(([entry]) => {
+      const { width, height } = entry.contentRect;
+      if (width && height) chart.resize(width, height);
     });
     if (ref.current) ro.observe(ref.current);
     return () => { ro.disconnect(); chart.remove(); };
     } catch (err) { console.error("IntradayLineChart error:", err); }
-  }, [bars, prevClose]);
+  }, [bars, prevClose, isDark, compact]);
 
-  return <div ref={ref} style={{ width: "100%", minHeight: 260, borderRadius: 8, overflow: "hidden" }} />;
+  return <div ref={ref} className={compact ? "study-plot" : undefined} style={{ width: "100%", minHeight: 260, borderRadius: 8, overflow: "hidden" }} />;
 }

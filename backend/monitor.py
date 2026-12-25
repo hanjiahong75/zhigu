@@ -32,7 +32,7 @@ logging.basicConfig(
     handlers=[logging.StreamHandler()],
 )
 
-ALERTS_FILE = Path(__file__).resolve().parent / "data" / "alerts.json"
+ALERTS_DIR = Path(__file__).resolve().parent / "data"
 MARKET_OPEN_MORNING = dtime(9, 30)
 MARKET_CLOSE_MORNING = dtime(11, 30)
 MARKET_OPEN_AFTERNOON = dtime(13, 0)
@@ -56,8 +56,9 @@ def get_watchlist():
     """Get active watchlist stocks from DB."""
     db = SessionLocal()
     try:
-        items = db.query(WatchlistItem).filter(WatchlistItem.is_active == True).all()
-        return [{"code": i.code, "name": i.name, "market": i.market} for i in items]
+        items = db.query(WatchlistItem).filter(
+            WatchlistItem.is_active.is_(True), WatchlistItem.user_id.isnot(None), WatchlistItem.market != "fund").all()
+        return [{"user_id": i.user_id, "code": i.code, "name": i.name, "market": i.market} for i in items]
     finally:
         db.close()
 
@@ -141,10 +142,10 @@ def check_stock(stock: dict) -> list[dict]:
     return alerts
 
 
-def save_alerts(alerts: list[dict]):
+def save_alerts(user_id: int, alerts: list[dict]):
     """Save alerts to JSON file."""
-    os.makedirs(ALERTS_FILE.parent, exist_ok=True)
-    with open(ALERTS_FILE, "w", encoding="utf-8") as f:
+    os.makedirs(ALERTS_DIR, exist_ok=True)
+    with open(ALERTS_DIR / f"alerts-{user_id}.json", "w", encoding="utf-8") as f:
         json.dump({
             "updated_at": datetime.now().isoformat(),
             "alerts": alerts[-20:],  # Keep last 20 alerts
@@ -159,16 +160,15 @@ def run_once():
         return
 
     logger.info(f"Checking {len(stocks)} stocks...")
-    all_alerts = []
+    by_user = {}
     for stock in stocks:
-        stock_alerts = check_stock(stock)
-        all_alerts.extend(stock_alerts)
+        alerts = check_stock(stock)
+        if alerts:
+            by_user.setdefault(stock["user_id"], []).extend(alerts)
 
-    if all_alerts:
-        save_alerts(all_alerts)
-        for a in all_alerts:
-            logger.info(f"ALERT: {a['message']}")
-    else:
+    for user_id, alerts in by_user.items():
+        save_alerts(user_id, alerts)
+    if not by_user:
         logger.info("No alerts triggered")
 
 

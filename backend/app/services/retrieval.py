@@ -9,12 +9,15 @@ def build_context_prompt(
     stock_code: str,
     user_message: str = "",
     max_items: int = 5,
+    *, user_id: int | None = None,
 ) -> str:
     """Build a context string by combining ChromaDB semantic search + latest summary."""
+    if user_id is None:
+        return ""
     parts = []
 
     # 1. ChromaDB semantic retrieval
-    chroma_context = _chroma_build_context(stock_code, user_message, max_items)
+    chroma_context = _chroma_build_context(stock_code, user_message, max_items, user_id=user_id)
     if chroma_context:
         parts.append(chroma_context)
 
@@ -23,7 +26,7 @@ def build_context_prompt(
     try:
         latest_summary = (
             db.query(InvestmentSummary)
-            .filter(InvestmentSummary.stock_code == stock_code)
+            .filter(InvestmentSummary.user_id == user_id, InvestmentSummary.stock_code == stock_code)
             .order_by(InvestmentSummary.created_at.desc())
             .first()
         )
@@ -33,7 +36,7 @@ def build_context_prompt(
         # 3. Recent analysis count
         count = (
             db.query(AnalysisCache)
-            .filter(AnalysisCache.stock_code == stock_code)
+            .filter(AnalysisCache.user_id == user_id, AnalysisCache.stock_code == stock_code)
             .count()
         )
         if count > 0:

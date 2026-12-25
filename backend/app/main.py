@@ -1,16 +1,14 @@
-﻿"""知股 - AI投研助手 FastAPI Backend."""
+"""知股 - AI投研助手 FastAPI Backend."""
 from fastapi import FastAPI
 from contextlib import asynccontextmanager
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
-from .api.routes import router, wechat_router
+from .api.routes import router
 from .models.database import init_db
 from .config import APP_TITLE, APP_VERSION, CORS_ORIGINS
 from .services.quote_poller import get_quote_poller
-from .services.watch_service import get_watch_monitor
+from .services.signal_monitor import get_signal_monitor
 from .services.auth_service import SECRET_KEY
 import asyncio
-import os
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -22,7 +20,7 @@ async def lifespan(app: FastAPI):
     init_db()
     poller = get_quote_poller()
     poller.start()
-    monitor = get_watch_monitor()
+    monitor = get_signal_monitor()
     monitor.start()
 
     async def _warmup():
@@ -57,11 +55,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-os.makedirs("data/uploads", exist_ok=True)
-app.mount("/uploads", StaticFiles(directory="data/uploads"), name="uploads")
-
 app.include_router(router)
-app.include_router(wechat_router)  # Phase 5: WeChat webhook (no /api prefix)
 
 @app.get("/")
 def root():

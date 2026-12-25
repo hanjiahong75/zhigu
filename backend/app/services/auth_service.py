@@ -1,4 +1,4 @@
-﻿"""Authentication service: JWT + password hashing."""
+"""Authentication service: JWT + password hashing."""
 
 import os
 import hashlib
@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from jose import JWTError, jwt
 from sqlalchemy.orm import Session
 from ..models.stock import User
+from ..utils.time import iso_utc
 
 SECRET_KEY = os.getenv("JWT_SECRET_KEY", "zhigu-jwt-secret-change-in-production")
 ALGORITHM = "HS256"
@@ -101,5 +102,5 @@ def get_user_by_id(db: Session, user_id: int) -> dict | None:
         "username": user.username,
         "nickname": user.nickname,
         "avatar": user.avatar,
-        "created_at": user.created_at.isoformat() if user.created_at else "",
+        "created_at": iso_utc(user.created_at),
     }

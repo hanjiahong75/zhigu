@@ -157,7 +157,7 @@ def search_popular(keyword: str, market: str) -> list[dict]:
     for s in stocks:
         if (keyword_lower in s["name"].lower() or
             keyword_lower in s["name_en"].lower() or
-            keyword_lower in s["code"]):
+            keyword_lower in s["code"].lower()):
             results.append(s)
     return results[:10]
 

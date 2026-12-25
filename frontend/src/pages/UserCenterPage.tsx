@@ -66,11 +66,11 @@ export default function UserCenterPage() {
   return (
     <App>
       <div style={{
-        minHeight: "100vh", background: "#f5f5f5",
+        minHeight: "100vh", background: "var(--bg-primary)",
         animation: "fadeIn 0.5s ease",
       }}>
         <div style={{ maxWidth: 600, margin: "0 auto", padding: "40px 24px" }}>
-          <Button icon={<ArrowLeftOutlined />} type="text" onClick={() => navigate("/chat")}
+          <Button icon={<ArrowLeftOutlined />} type="text" onClick={() => navigate("/home")}
             style={{ marginBottom: 24, animation: "slideInLeft 0.4s ease" }}>
             返回聊天
           </Button>
@@ -115,7 +115,7 @@ export default function UserCenterPage() {
         </div>
       </div>
 
-      <Modal title="修改密码" open={pwModal} onCancel={() => setPwModal(false)} footer={null} destroyOnClose>
+      <Modal title="修改密码" open={pwModal} onCancel={() => setPwModal(false)} footer={null} destroyOnHidden>
         <Form onFinish={handleChangePw} layout="vertical">
           <Form.Item name="old_password" label="原密码" rules={[{ required: true, message: "请输入原密码" }]}>
             <Input.Password prefix={<LockOutlined />} />

@@ -2,14 +2,15 @@ import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { App, Button, Dropdown, Result, Segmented, Skeleton, Tooltip } from "antd";
 import {
-  CameraOutlined, DeleteOutlined, EditOutlined, EllipsisOutlined, EyeInvisibleOutlined, EyeOutlined,
+  BellOutlined, CameraOutlined, DeleteOutlined, EditOutlined, EllipsisOutlined, EyeInvisibleOutlined, EyeOutlined,
   InfoCircleOutlined, PlusOutlined, ReloadOutlined, RightOutlined, RobotOutlined,
 } from "@ant-design/icons";
-import { getPortfolio, removePortfolioItem, deletePortfolio } from "../api/client";
+import { getPortfolio, removePortfolioItem, deletePortfolio, watchHolding } from "../api/client";
 import { useAuth } from "../api/auth";
 import { useChat } from "../api/ChatContext";
 import type { Portfolio, PortfolioItem } from "../types";
 import HoldingEditor, { kinds, type EditorMode } from "./HoldingEditor";
+import PortfolioDiagnosis from "./PortfolioDiagnosis";
 import "./holdings.css";
 
 type Kind = PortfolioItem["asset_type"];
@@ -47,16 +48,17 @@ function Allocation({ data, hidden }: { data: Portfolio; hidden: boolean }) {
   </div>;
 }
 
-export default function PortfolioPanel() {
+export default function PortfolioPanel({ onOpenWatch }: { onOpenWatch?: () => void }) {
   const { message, modal } = App.useApp();
   const { user } = useAuth();
-  const { setInput } = useChat();
+  const { setInput, threadId, loadThread, loadThreads, loading } = useChat();
   const navigate = useNavigate();
   const privacyKey = "zhigu_holdings_hidden:" + user?.id;
   const [hidden, setHidden] = useState(() => localStorage.getItem(privacyKey) === "1");
   const [data, setData] = useState<Portfolio>();
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
+  const [watching, setWatching] = useState<number>();
   const [editor, setEditor] = useState<EditorMode>();
   const [filter, setFilter] = useState<Kind | "all">("all");
 
@@ -72,6 +74,21 @@ export default function PortfolioPanel() {
     } finally { setBusy(false); }
   }
   useEffect(() => { load(); }, []);
+
+  async function watch(item: PortfolioItem) {
+    setWatching(item.id);
+    try {
+      const result = await watchHolding(item.id);
+      if (result.added) await loadThreads();
+      if (result.thread_id !== threadId) await loadThread(result.thread_id);
+      onOpenWatch?.();
+      message.success(item.stock_name + (result.added ? "已加入盯盘" : "已在盯盘中"));
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : "暂时无法加入盯盘");
+    } finally {
+      setWatching(undefined);
+    }
+  }
 
   function confirmRemove(item?: PortfolioItem) {
     modal.confirm({
@@ -148,6 +165,7 @@ export default function PortfolioPanel() {
         </div>
         <Allocation data={data} hidden={hidden} />
       </div>
+      {!busy && !hidden && <PortfolioDiagnosis portfolio={data} />}
       <div className="holding-toolbar">
         <Segmented value={filter} onChange={v => setFilter(v as typeof filter)} options={[
           { label: "全部", value: "all" }, ...categories.map(value => ({ label: kinds[value], value })),
@@ -177,7 +195,7 @@ export default function PortfolioPanel() {
             return <div className={"holding-row holding-line " + item.asset_type} key={item.id}>
               <button type="button" className="holding-asset" title={detail} disabled={!item.stock_code} onClick={() => open(item)}>
                 <i>{fund ? "基" : item.asset_type === "etf" ? "ETF" : item.market === "sh" ? "沪" : "深"}</i>
-                <span><b>{item.stock_name}</b><small>{item.stock_code || "未填代码"}{item.stock_code && <RightOutlined />}</small></span>
+                <span><b>{item.stock_name}</b><small>{item.stock_code || "未填代码"}{!hidden && item.sector && " · " + item.sector}{item.stock_code && <RightOutlined />}</small></span>
               </button>
               <span><b>{number(item.value)}</b><small>{number(data.total_value ? item.value / data.total_value * 100 : null, false, true)}</small></span>
               <span><b>{number(item.cost_amount)}</b><small>{fund ? "按金额录入" : hidden ? "••••" : item.quantity.toLocaleString("zh-CN") + (item.asset_type === "stock" ? " 股" : " 份")}</small></span>
@@ -188,6 +206,10 @@ export default function PortfolioPanel() {
                 <small title={item.source}>{item.as_of ? quoteTime.format(new Date(item.as_of)) : item.source}</small>
               </span>
               <div className="holding-tools">
+                {!fund && onOpenWatch && <Tooltip title={loading ? "请等待当前回答完成" : "加入或查看智能盯盘"}>
+                  <Button type="text" shape="circle" loading={watching === item.id} disabled={busy || loading || !!watching}
+                    aria-label={"盯盘" + item.stock_name} icon={<BellOutlined />} onClick={() => watch(item)} />
+                </Tooltip>}
                 <Button type="text" shape="circle" disabled={busy} aria-label={"编辑" + item.stock_name} icon={<EditOutlined />}
                   onClick={() => hidden ? message.info("请先显示金额，再编辑持仓") : setEditor(item)} />
                 <Button type="text" shape="circle" disabled={busy} aria-label={"移除" + item.stock_name}

@@ -4,7 +4,8 @@ import json
 import logging
 import math
 import os
-from datetime import datetime, timezone, timedelta
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timezone, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from functools import lru_cache
 from typing import Optional
@@ -12,8 +13,9 @@ from typing import Optional
 from curl_cffi import requests
 from sqlalchemy.orm import Session
 
+from ..models.database import SessionLocal
 from ..models.stock import Portfolio, PortfolioItem
-from .stock_data import get_batch_quotes, get_kline_data
+from .stock_data import get_batch_quotes, get_kline_data, get_fund_nav
 
 logger = logging.getLogger(__name__)
 
@@ -96,7 +98,7 @@ def _get_portfolio(db: Session, user_id: int) -> Optional[Portfolio]:
     return db.query(Portfolio).filter(Portfolio.user_id == user_id).first()
 
 
-def _market(item: PortfolioItem) -> str:
+def holding_market(item: PortfolioItem) -> str:
     if item.asset_type == "fund":
         return "fund"
     return "sh" if item.stock_code.startswith(("5", "6", "9")) else "sz"
@@ -109,7 +111,7 @@ def _money(price, quantity=1, *, minus=0) -> float:
 
 
 def _value_item(item: PortfolioItem, quotes: dict, today: str) -> dict:
-    market = _market(item)
+    market = holding_market(item)
     price = item.current_price or 0
     daily = daily_pct = None
     source, as_of = "录入金额", None
@@ -151,7 +153,7 @@ def get_portfolio_with_prices(db: Session, user_id: int) -> Optional[dict]:
     if not portfolio:
         return None
 
-    codes = [f"{_market(i)}:{i.stock_code}" for i in portfolio.items if i.asset_type != "fund"]
+    codes = [f"{holding_market(i)}:{i.stock_code}" for i in portfolio.items if i.asset_type != "fund"]
     quotes = get_batch_quotes(codes, allow_pre_close=True) if codes else {}
     today = datetime.now(CHINA).strftime("%Y-%m-%d")
     items = [_value_item(i, quotes, today) for i in portfolio.items]
@@ -164,6 +166,7 @@ def get_portfolio_with_prices(db: Session, user_id: int) -> Optional[dict]:
         "id": portfolio.id, "name": portfolio.name, "items": items,
         "total_value": total_value, "total_cost": total_cost, "total_profit": total_profit,
         "total_profit_pct": round(total_profit / total_cost * 100, 2) if total_cost else None,
+        "diagnosis": _diagnose(items, total_value),
         "total_daily_return": _money(math.fsum(daily)) if daily and len(daily) == len(items) else None,
     }
 
@@ -185,76 +188,108 @@ def build_portfolio_context(db: Session, user_id: int) -> str:
                       f"{item['source']} {item['current_price']}元")
         lines.append(f"{name}{code} {detail}，持有盈亏{item['profit_loss']:+.2f}元")
     lines.append(f"总持仓市值{portfolio['total_value']:.2f}元，总盈亏{portfolio['total_profit']:+.2f}元")
+    diagnosis = portfolio["diagnosis"]
+    if diagnosis["concentration"]:
+        lines.append(diagnosis["summary"] + f"，前三项合计{diagnosis['concentration']['top3_pct']}%。")
+        labels = "、".join(f"{s['name']} {s['weight_pct']}%" for s in diagnosis["sectors"][:8])
+        lines.append(f"录入的行业或主题（非基金穿透） {labels}，未分类 {diagnosis['unclassified_pct']}%。")
     return "\n".join(lines)
 
 
-def calc_portfolio_risk(db: Session, user_id: int) -> dict:
-    """Calculate risk metrics: Sharpe ratio and max drawdown."""
-    import math
-    from collections import defaultdict
-
-    portfolio = _get_portfolio(db, user_id)
-    if not portfolio or not portfolio.items:
-        return {"sharpe_ratio": None, "max_drawdown": None, "message": "无持仓数据"}
-
-    # Get items with stock codes (can't compute for funds without codes)
-    stock_items = [i for i in portfolio.items if i.stock_code and i.asset_type != "fund"]
-    if not stock_items:
-        return {"sharpe_ratio": None, "max_drawdown": None, "message": "无可计算的股票/ETF持仓"}
-
+def _holding_history(item: dict) -> dict[str, float]:
+    """股票按当前数量回算，场外基金从录入市值按披露日增长率倒推。"""
+    code = item["stock_code"]
+    fund = item["market"] == "fund"
+    if not code:
+        return {}
     try:
-        # Fetch kline data for each holding (last 120 trading days)
-        daily_values = defaultdict(float)
-        for item in stock_items:
-            market = _market(item)
-            kline = get_kline_data(item.stock_code, market, 120, "101")
-            if not kline:
+        rows = (get_fund_nav(code).get("nav_history", []) if fund
+                else get_kline_data(code, item["market"], 120, "101"))
+        prices = {}
+        rates = {}
+        today = datetime.now(CHINA).date()
+        for row in rows:
+            price = row.get("nav" if fund else "close")
+            if not isinstance(price, (int, float)) or not math.isfinite(price) or price <= 0:
                 continue
-            weight = item.quantity * item.current_price
-            for bar in kline:
-                daily_values[bar["date"]] += weight * (bar["close"] / kline[-1]["close"])
+            try:
+                day = date.fromisoformat(str(row.get("date", ""))[:10])
+            except ValueError:
+                continue
+            if day <= today:
+                prices[day.isoformat()] = price
+                if fund:
+                    rates[day.isoformat()] = row.get("daily_return")
+        if not prices:
+            return {}
+        days = sorted(prices)[-120:]
+        if not fund:
+            return {day: prices[day] * item["quantity"] for day in days} if item["quantity"] > 0 else {}
 
-        if len(daily_values) < 30:
-            return {"sharpe_ratio": None, "max_drawdown": None, "message": "历史数据不足（需30个交易日以上）"}
+        # 分红除息会降低单位净值。缺少增长率时只保留能从最近一天连续回算的部分。
+        value = item["holding_amount"]
+        history = {}
+        for day in reversed(days):
+            if not value or value <= 0 or not math.isfinite(value):
+                break
+            history[day] = value
+            rate = rates[day]
+            if not isinstance(rate, (int, float)) or not math.isfinite(rate) or rate <= -100:
+                break
+            value /= 1 + rate / 100
+        return history
+    except Exception as exc:
+        logger.warning("持仓历史行情获取失败 (%s)", type(exc).__name__)
+        return {}
 
-        # Sort by date and build daily return series
-        sorted_dates = sorted(daily_values.keys())
-        values = [daily_values[d] for d in sorted_dates]
-        returns = []
-        for i in range(1, len(values)):
-            if values[i-1] > 0:
-                returns.append((values[i] - values[i-1]) / values[i-1])
 
-        if len(returns) < 20:
-            return {"sharpe_ratio": None, "max_drawdown": None, "message": "收益率数据不足"}
+def calc_portfolio_risk(db: Session, user_id: int) -> dict:
+    """只在各入选标的都有有效价格的日期模拟当前组合，不补零。"""
+    portfolio = _get_portfolio(db, user_id)
+    holdings = [{"id": i.id, "stock_code": i.stock_code, "market": holding_market(i),
+                 "quantity": i.quantity, "holding_amount": i.holding_amount}
+                for i in portfolio.items] if portfolio else []
+    result = {
+        "sharpe_ratio": None, "max_drawdown": None, "annual_volatility": None,
+        "covered_ids": [], "excluded": [], "trading_days": 0, "message": None,
+        "start_date": None, "end_date": None,
+    }
+    if not holdings:
+        return {**result, "message": "暂无持仓数据"}
 
-        # Sharpe ratio (annualized)
-        avg_return = sum(returns) / len(returns)
-        variance = sum((r - avg_return) ** 2 for r in returns) / (len(returns) - 1)
-        std_dev = math.sqrt(variance) if variance > 0 else 0
-        risk_free_daily = 0.025 / 252  # 2.5% annual risk-free rate
-        sharpe = ((avg_return - risk_free_daily) / std_dev * math.sqrt(252)) if std_dev > 0 else 0
+    series = {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for item, history in zip(holdings, pool.map(_holding_history, holdings)):
+            if len(history) < 30:
+                reason = "缺少基金代码" if not item["stock_code"] else "可用历史数据不足 30 日"
+                result["excluded"].append({"id": item["id"], "reason": reason})
+                continue
+            series[item["id"]] = history
+    if not series:
+        return {**result, "message": "暂无足够的历史价格，需至少 30 个交易日。"}
 
-        # Max drawdown
-        peak = values[0]
-        max_dd = 0
-        for v in values:
-            if v > peak:
-                peak = v
-            dd = (peak - v) / peak if peak > 0 else 0
-            if dd > max_dd:
-                max_dd = dd
+    days = sorted(set.intersection(*(set(s) for s in series.values())))
+    if len(days) < 30:
+        result["excluded"].extend({"id": key, "reason": "共同交易日不足 30 日"} for key in series)
+        return {**result, "message": f"只有 {len(days)} 个共同交易日，至少需要 30 日。"}
 
-        return {
-            "sharpe_ratio": round(sharpe, 3),
-            "max_drawdown": round(max_dd * 100, 2),
-            "trading_days": len(returns),
-            "message": None,
-        }
-
-    except Exception as e:
-        logger.error(f"Risk calculation failed: {str(e)}")
-        return {"sharpe_ratio": None, "max_drawdown": None, "message": f"计算失败：{str(e)[:50]}"}
+    result["covered_ids"] = list(series)
+    values = [math.fsum(s[d] for s in series.values()) for d in days]
+    returns = [v / prev - 1 for prev, v in zip(values, values[1:])]
+    avg = math.fsum(returns) / len(returns)
+    std = math.sqrt(math.fsum((r - avg) ** 2 for r in returns) / (len(returns) - 1))
+    sharpe = (avg - 0.025 / 252) / std * math.sqrt(252) if std > 1e-12 else None
+    peak = values[0]
+    max_dd = 0
+    for value in values:
+        peak = max(peak, value)
+        max_dd = max(max_dd, 1 - value / peak)
+    return {
+        **result, "sharpe_ratio": round(sharpe, 3) if sharpe is not None else None,
+        "max_drawdown": round(max_dd * 100, 2),
+        "annual_volatility": round(std * math.sqrt(252) * 100, 2),
+        "trading_days": len(returns), "start_date": days[0], "end_date": days[-1],
+    }
 
 
 def save_portfolio_items(db: Session, items: list[dict], image_path: str = "", *, user_id: int) -> Portfolio:
@@ -312,64 +347,92 @@ def remove_portfolio_item(db: Session, item_id: int, *, user_id: int) -> bool:
     return True
 
 
-def calc_portfolio_diagnosis(db: Session, user_id: int) -> dict:
-    """持仓占比与盈亏沿用持仓页的估值口径。"""
-    portfolio = get_portfolio_with_prices(db, user_id)
-    if not portfolio or not portfolio["items"]:
-        return {"concentration": None, "items": [], "summary": "暂无持仓数据"}
+def _diagnose(items: list[dict], total: float) -> dict:
+    """集中度和行业分布都使用整份持仓的同一估值快照。"""
+    if not items or total <= 0:
+        return {"concentration": None, "items": [], "sectors": [], "unclassified_pct": None,
+                "summary": "暂无可用的持仓市值"}
 
-    items = []
-    green = yellow = red = 0
-    for item in portfolio["items"]:
-        profit_pct = item["profit_pct"] or 0
+    def pct(value):
+        return round(value / total * 100, 1)
 
-        if profit_pct > 5:
-            signal = "green"
-            reason = f"盈利{profit_pct:.1f}%"
-        elif profit_pct < -10:
-            signal = "red"
-            reason = f"亏损{abs(profit_pct):.1f}%"
-        elif profit_pct < -5:
-            signal = "yellow"
-            reason = f"小幅亏损{abs(profit_pct):.1f}%"
-        elif profit_pct >= 0:
-            signal = "green"
-            reason = "持仓正常"
+    rows = []
+    groups = {}
+    unclassified = 0
+    ranked = sorted(items, key=lambda item: item["value"], reverse=True)
+    for item in ranked:
+        value = item["value"]
+        label = item["sector"].strip()
+        if label:
+            groups.setdefault(label, []).append(value)
         else:
-            signal = "yellow"
-            reason = "轻微浮动"
-
-        if signal == "green": green += 1
-        elif signal == "yellow": yellow += 1
-        elif signal == "red": red += 1
-
-        items.append({
-            "stock_code": item["stock_code"],
-            "stock_name": item["stock_name"],
-            "asset_type": item["asset_type"],
-            "weight_pct": round(item["value"] / portfolio["total_value"] * 100, 1) if portfolio["total_value"] else 0,
-            "profit_pct": round(profit_pct, 2),
-            "change_today": item["daily_return_pct"],
-            "signal": signal,
-            "reason": reason,
+            unclassified += value
+        weight = pct(value)
+        loss = item["profit_pct"]
+        reasons = []
+        if value > total * 0.4:
+            reasons.append("单项占比超过 40%")
+        if loss is not None and loss < 0:
+            reasons.append(f"持有亏损 {abs(loss):.2f}%")
+        if not label:
+            reasons.append("未标注行业或主题")
+        rows.append({
+            "id": item["id"], "stock_code": item["stock_code"], "stock_name": item["stock_name"],
+            "asset_type": item["asset_type"], "market": item["market"], "sector": label,
+            "weight_pct": weight, "profit_pct": loss, "change_today": item["daily_return_pct"],
+            "signal": "red" if loss is not None and loss < -10 else "yellow" if reasons else "grey",
+            "reason": "，".join(reasons) or "未触发集中度或亏损提示",
         })
 
-    top1 = sorted(items, key=lambda x: x["weight_pct"], reverse=True)
-    top1_pct = top1[0]["weight_pct"] if top1 else 0
-    top3_pct = sum(x["weight_pct"] for x in top1[:3])
-    warning = "持仓过于集中，建议分散风险" if top1_pct > 40 else None
-
-    summary_parts = []
-    if green > 0: summary_parts.append(f"{green}只健康")
-    if yellow > 0: summary_parts.append(f"{yellow}只需关注")
-    if red > 0: summary_parts.append(f"{red}只风险较高")
-    summary = "，".join(summary_parts) if summary_parts else "数据不足"
-
+    sectors = [{"name": name, "count": len(values), "weight_pct": pct(math.fsum(values))}
+               for name, values in groups.items()]
+    sectors.sort(key=lambda group: group["weight_pct"], reverse=True)
+    first = rows[0]
+    top3 = pct(math.fsum(i["value"] for i in ranked[:3]))
+    warnings = []
+    if first["weight_pct"] > 40:
+        warnings.append("单项占比超过 40%")
+    if len(items) > 3 and top3 > 60:
+        warnings.append("前三项合计超过 60%")
+    if sectors and sectors[0]["weight_pct"] > 50:
+        warnings.append(f"{sectors[0]['name']}占比超过一半")
     return {
-        "concentration": {"top3_pct": round(top3_pct, 1), "top1_pct": round(top1_pct, 1), "top1_name": top1[0]["stock_name"] if top1 else "", "warning": warning},
-        "items": items,
-        "summary": summary,
+        "concentration": {"top1_name": first["stock_name"], "top1_pct": first["weight_pct"],
+                          "top3_pct": top3, "warning": "，".join(warnings) or None},
+        "items": rows, "sectors": sectors, "unclassified_pct": pct(unclassified),
+        "summary": f"最大持仓为{first['stock_name']}，占 {first['weight_pct']:.1f}%",
     }
+
+
+def calc_portfolio_diagnosis(db: Session, user_id: int) -> dict:
+    portfolio = get_portfolio_with_prices(db, user_id)
+    return portfolio["diagnosis"] if portfolio else _diagnose([], 0)
+
+
+def prepare_portfolio_report(user_id: int) -> Optional[dict]:
+    """固定持仓解读只发送名称、权重和统计指标，省略账号、金额与交易数量。"""
+    db = SessionLocal()
+    try:
+        portfolio = get_portfolio_with_prices(db, user_id)
+        if not portfolio or not portfolio["diagnosis"]["concentration"]:
+            return None
+        diagnosis = portfolio["diagnosis"]
+        risk = calc_portfolio_risk(db, user_id)
+        covered = set(risk.pop("covered_ids"))
+        risk.pop("excluded")
+        risk["covered_count"] = len(covered)
+        risk["coverage_pct"] = round(math.fsum(i["value"] for i in portfolio["items"]
+                                                if i["id"] in covered) / portfolio["total_value"] * 100, 1)
+        return {
+            "count": len(portfolio["items"]), "concentration": diagnosis["concentration"],
+            "sectors": diagnosis["sectors"][:10], "unclassified_pct": diagnosis["unclassified_pct"],
+            "largest_holdings": [{key: item[key] for key in ("stock_name", "asset_type", "weight_pct", "sector")}
+                                 for item in diagnosis["items"][:5]],
+            "risk": risk,
+        }
+    finally:
+        db.close()
+
 
 def delete_portfolio(db: Session, user_id: int) -> bool:
     """Delete portfolio and all items."""

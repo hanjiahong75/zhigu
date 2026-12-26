@@ -1,4 +1,8 @@
 """Stock data service using akshare + direct eastmoney API."""
+import json
+from html import unescape
+from urllib.parse import urlsplit
+
 import akshare as ak
 from curl_cffi import requests
 import pandas as pd
@@ -6,6 +10,8 @@ import re
 from typing import Optional
 from ..config import QUOTE_POLL_CHUNK_SIZE, KLINE_TOLERANCE_PCT
 from .cache_utils import memo_ttl
+from .fund_data import get_fund_nav, get_fund_recommendations, search_funds
+from .fund_disclosures import get_fund_holdings
 
 
 def _safe_float(v, default: float = 0.0) -> float:
@@ -45,6 +51,23 @@ def _suggest_a_shares(query: str) -> Optional[list[dict]]:
 @memo_ttl(3600)
 def _a_share_directory():
     return ak.stock_info_a_code_name()[["code", "name"]].dropna()
+
+
+@memo_ttl(3600)
+def get_stock_industry(code: str) -> str:
+    """仅在录入者主动查询时查找 A 股行业，识别结果可编辑。"""
+    try:
+        secid = ("1." if code.startswith("6") else "0.") + code
+        response = requests.get("https://push2.eastmoney.com/api/qt/stock/get",
+                                params={"secid": secid, "fields": "f57,f127"}, timeout=5)
+        response.raise_for_status()
+        fields = response.json().get("data") or {}
+        sector = fields.get("f127")
+        if fields.get("f57") == code and isinstance(sector, str) and sector.strip() != "-":
+            return sector.strip()
+    except (requests.RequestsError, ValueError, AttributeError):
+        pass
+    return ""
 
 
 def search_stocks(keyword: str) -> list[dict]:
@@ -448,220 +471,76 @@ def get_market_indices() -> list[dict]:
     return [{**q, "code": secid[2:]} for secid, q in quotes.items()]
 
 # ── News ──────────────────────────────────────────────
-@memo_ttl(300)
-def get_stock_news(code: str, market: str) -> list[dict]:
-    # 用对应的公司名检索，避免六位代码命中其他交易所的同码标的。
-    quote = get_realtime_quote(code, market)
-    name = (quote or {}).get("name")
-    if not name:
-        return []
+def _news_text(value, limit: int) -> str:
+    return " ".join(re.sub(r"<[^>]*>", "", unescape(str(value or ""))).split())[:limit]
+
+
+def _article(title, url, intro, source, published) -> dict | None:
+    title = _news_text(title, 250)
     try:
-        frame = ak.stock_news_em(symbol=name)
-    except Exception as exc:
-        raise RuntimeError("个股新闻源暂时不可用") from exc
-    if frame is None or frame.empty:
-        return []
-    items = []
-    for row in frame.fillna("").to_dict("records"):
-        title = str(row.get("新闻标题", "")).strip()
-        url = str(row.get("新闻链接", ""))
-        if not title or not url.startswith(("https://", "http://")):
-            continue
-        if name not in title and name not in str(row.get("新闻内容", "")):
-            continue
-        items.append({"title": title, "url": url, "source": row.get("文章来源") or "东方财富",
-                      "published_at": _quote_time(str(row.get("发布时间", "")))})
-    return sorted(items, key=lambda i: i["published_at"] or "", reverse=True)
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if not title or parts.scheme not in ("https", "http") or not parts.hostname:
+        return None
+    return {"title": title, "url": url, "intro": _news_text(intro, 600),
+            "source": _news_text(source, 80), "published_at": _quote_time(published)}
 
 
 @memo_ttl(120)
-def get_news(page: int = 1, limit: int = 20) -> dict:
-    import time as _t
-    url = f"https://feed.mix.sina.com.cn/api/roll/get?pageid=153&lid=2509&k=&num={limit}&page={page}&_={int(_t.time())}"
-    try:
-        r = requests.get(url, headers={"Referer":"https://finance.sina.com.cn"}, timeout=15)
-        data = r.json()
-        items = []
-        for it in data.get("result",{}).get("data",[]):
-            items.append({"title":it.get("title",""),"url":it.get("url",""),"intro":it.get("intro",""),
-                          "ctime":it.get("ctime",""),"source":it.get("source","新浪财经")})
-        return {"news":items, "total":data.get("result",{}).get("total",0)}
-    except Exception as e:
-        print(f"get_news err: {e}")
-        return {"news":[], "total":0}
-
-# ── Fund Search ────────────────────────────────────────
-_fund_cache: dict = {}
-_fund_cache_ts: float = 0
-
-@memo_ttl(300)
-def search_funds(keyword: str) -> list[dict]:
-    global _fund_cache, _fund_cache_ts
-    import time as _t
-    kw = keyword.strip().lower()
-    now = _t.time()
-    if not _fund_cache or (now - _fund_cache_ts) > 3600:
-        try:
-            df = ak.fund_name_em()
-            _fund_cache = {row["基金代码"]: {"code":row["基金代码"],"name":row["基金简称"],
-                "pinyin":row["拼音全称"],"pinyin_short":row["拼音缩写"],"fund_type":row["基金类型"]}
-                for _,row in df.iterrows()}
-            _fund_cache_ts = now
-        except Exception as e:
-            print(f"search_funds err: {e}"); return []
-    results = []
-    for cd, info in _fund_cache.items():
-        if kw in info["code"] or kw in info["name"].lower() or kw in info["pinyin"].lower() or kw in info["pinyin_short"].lower():
-            results.append(info)
-    results.sort(key=lambda x: (x["code"]!=keyword, x["code"]))
-    return results[:30]
-
-# ── Fund NAV ───────────────────────────────────────────
-@memo_ttl(300)
-def get_fund_nav(code: str) -> dict:
-    try:
-        df = ak.fund_open_fund_info_em(symbol=code, indicator="单位净值走势")
-        if df is None or df.empty: return {"error":"基金未找到"}
-        try:
-            idf = ak.fund_individual_basic_info_xq(symbol=code)
-            info = dict(zip(idf["item"], idf["value"]))
-        except Exception:
-            info = {}
-        df.columns = ["date","nav","daily_return"]
-        df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
-        df["nav"] = pd.to_numeric(df["nav"], errors="coerce")
-        df["daily_return"] = pd.to_numeric(df["daily_return"], errors="coerce")
-        df = df.dropna(subset=["nav"]).sort_values("date")
-        if df.empty: return {"error":"无净值数据"}
-        nl = df.to_dict(orient="records")
-        lt = nl[-1]
-        def cr(days):
-            if len(nl)<2: return None
-            si = max(0, len(nl)-1-days)
-            sn, en = nl[si]["nav"], lt["nav"]
-            if sn and sn>0: return round((en/sn-1)*100,2)
-            return None
-        periods = {"近1月":cr(22),"近3月":cr(66),"近6月":cr(132),"近1年":cr(252),"近2年":cr(504),"近5年":cr(1260)}
-        if len(nl)>1 and nl[0]["nav"] and nl[0]["nav"]>0:
-            periods["成立以来"] = round((lt["nav"]/nl[0]["nav"]-1)*100,2)
-        return {"code":code,"name":info.get("基金名称",""),"fund_type":info.get("基金类型",""),
-                "company":info.get("基金公司",""),"setup_date":info.get("成立时间",""),
-                "manager":info.get("基金经理",""),"nav":lt["nav"],"daily_return":lt.get("daily_return"),
-                "nav_date":lt["date"],"period_returns":periods,"nav_history":nl}
-    except Exception as e:
-        print(f"get_fund_nav err {code}: {e}")
-        return {"error":str(e)}
-
-# ── Fund Recommendations ───────────────────────────────
-import concurrent.futures as _cf
-import threading as _threading
-
-_fund_rank_cache: dict = {}
-_fund_rank_lock = _threading.Lock()
-
-
-def _fund_rank(sym: str):
-    """Fetch & memoize the akshare fund rank DataFrame for a symbol (2 min)."""
-    import time as _t
-    now = _t.time()
-    with _fund_rank_lock:
-        hit = _fund_rank_cache.get(sym)
-        if hit and (now - hit[0]) < 120:
-            return hit[1]
-    df = ak.fund_open_fund_rank_em(symbol=sym)
-    with _fund_rank_lock:
-        _fund_rank_cache[sym] = (now, df)
-    return df
-
-
-def _fund_card(r) -> dict:
-    """Map one fund-rank DataFrame row to a recommendation payload entry.
-
-    Single source of truth for every picker below so the field lists cannot drift.
-    Each numeric field is NaN-guarded: a bare NaN would be serialised as the invalid
-    JSON literal ``NaN`` and make the browser's JSON.parse throw for the whole page.
-    """
-    def num(col):
-        v = r.get(col)
-        return float(v) if pd.notna(v) else None
-
-    fee = r.get("手续费")
-    return {
-        "code": str(r["基金代码"]),
-        "name": str(r["基金简称"]),
-        "nav": num("单位净值"),
-        "daily_return": num("日增长率"),
-        "return_1m": num("近1月"),
-        "return_3m": num("近3月"),
-        "return_6m": num("近6月"),
-        "return_ytd": num("今年来"),
-        "return_1y": num("近1年"),
-        "fee": str(fee).strip() if pd.notna(fee) else None,
+def get_stock_news(code: str, market: str) -> list[dict]:
+    # 用公开行情中的名称检索，避免同码指数、账号自定义名称混入查询。
+    name = (get_realtime_quote(code, market) or {}).get("name")
+    if not name:
+        raise RuntimeError("暂时无法核对股票名称")
+    query = {
+        "keyword": name, "type": ["cmsArticleWebOld"], "client": "web",
+        "clientType": "web", "clientVersion": "curr",
+        "param": {"cmsArticleWebOld": {"searchScope": "default", "sort": "time",
+                                       "pageIndex": 1, "pageSize": 12, "preTag": "", "postTag": ""}},
     }
-
-
-@memo_ttl(300)
-def get_fund_recommendations() -> dict:
-    import time as _t, random as _rd
-    now = _t.time()
-
-    def pick(sym, cnt=8, sc="近1年"):
-        try:
-            df = _fund_rank(sym)
-            df = df.dropna(subset=[sc]).sort_values(sc, ascending=False)
-            pool = df.head(30)
-            sel = pool.sample(n=min(cnt, len(pool)), random_state=int(now) % 10000)
-            return [_fund_card(r) for _, r in sel.iterrows()]
-        except Exception as e:
-            print(f"pick({sym}) err: {e}"); return []
-
-    def gold_oil(cnt=8):
-        try:
-            df = _fund_rank("全部")  # reuse the cached "全部" table
-            m = df["基金简称"].str.contains("黄金|石油", na=False, case=False)
-            go = df[m].dropna(subset=["近1年"]).sort_values("近1年", ascending=False)
-            pool = go.head(min(30, len(go)))
-            sel = pool.sample(n=min(cnt, len(pool)), random_state=int(now) % 10000 + 1)
-            return [_fund_card(r) for _, r in sel.iterrows()]
-        except Exception as e:
-            print(f"gold_oil err: {e}"); return []
-
-    with _cf.ThreadPoolExecutor(max_workers=4) as ex:
-        f_hot = ex.submit(pick, "全部", 8, "近1年")
-        f_bond = ex.submit(pick, "债券型", 8, "近1年")
-        f_index = ex.submit(pick, "指数型", 8, "近1年")
-        f_qdii = ex.submit(pick, "QDII", 8, "近1年")
-        f_comm = ex.submit(gold_oil, 8)
-        res = {
-            "hot": f_hot.result(),
-            "bond": f_bond.result(),
-            "index": f_index.result(),
-            "qdii": f_qdii.result(),
-            "commodity": f_comm.result(),
-        }
-    return res
-
-# ── Fund Holdings ──────────────────────────────────────
-@memo_ttl(300)
-def get_fund_holdings(code: str) -> dict:
     try:
-        sdf = ak.fund_portfolio_hold_em(symbol=code)
-        if sdf is None or sdf.empty:
-            return {"stocks":[],"industries":[],"quarter":""}
-        lq = sdf["季度"].iloc[0]
-        ls = sdf[sdf["季度"]==lq].head(10)
-        stocks = [{"code":str(r["股票代码"]),"name":str(r["股票名称"]),"pct":float(r["占净值比例"])} for _,r in ls.iterrows()]
-        try:
-            idf = ak.fund_portfolio_industry_allocation_em(symbol=code)
-            li = idf["截止时间"].iloc[0] if not idf.empty else ""
-            lid = idf[idf["截止时间"]==li].head(10)
-            industries = [{"name":str(r["行业类别"]),"pct":float(r["占净值比例"])} for _,r in lid.iterrows()]
-        except Exception:
-            industries = []
-        return {"quarter":lq,"stocks":stocks,"industries":industries}
-    except Exception as e:
-        print(f"get_fund_holdings err {code}: {e}")
-        return {"stocks":[],"industries":[],"quarter":""}
+        response = requests.get("https://search-api-web.eastmoney.com/search/jsonp",
+                                params={"cb": "news", "param": json.dumps(query, ensure_ascii=False)},
+                                headers={"Referer": "https://so.eastmoney.com/"}, timeout=6)
+        response.raise_for_status()
+        payload = response.text.strip().removeprefix("news(").removesuffix(";").removesuffix(")")
+        rows = json.loads(payload)["result"]["cmsArticleWebOld"]
+        items = []
+        for row in rows:
+            article_id = str(row.get("code", ""))
+            if not article_id.isdigit():
+                continue
+            item = _article(row.get("title"), f"https://finance.eastmoney.com/a/{article_id}.html",
+                            row.get("content"), row.get("mediaName") or "东方财富", row.get("date"))
+            if item and (name in item["title"] or name in item["intro"]):
+                items.append(item)
+        return sorted(items, key=lambda i: i["published_at"] or "", reverse=True)
+    except (requests.RequestsError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise RuntimeError("个股新闻源暂时不可用") from exc
+
+
+@memo_ttl(30)
+def get_news(page: int = 1, limit: int = 20) -> dict:
+    try:
+        response = requests.get("https://feed.mix.sina.com.cn/api/roll/get",
+                                params={"pageid": 153, "lid": 2509, "num": limit, "page": page},
+                                headers={"Referer": "https://finance.sina.com.cn"}, timeout=8)
+        response.raise_for_status()
+        result = response.json()["result"]
+        rows = result["data"]
+        items = []
+        for row in rows:
+            item = _article(row.get("title"), str(row.get("url") or "").strip(), row.get("intro"),
+                            row.get("source") or "新浪财经", row.get("ctime"))
+            if item:
+                items.append({**item, "ctime": row.get("ctime")})
+        total = int(result.get("total") or 0)
+        return {"news": items, "total": total, "has_more": bool(rows) and (
+            page * limit < total if total else len(rows) == limit)}
+    except (requests.RequestsError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise RuntimeError("市场资讯源暂时不可用") from exc
+
 
 # ── Global Indices ─────────────────────────────────────
 @memo_ttl(30)

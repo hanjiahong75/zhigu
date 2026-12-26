@@ -49,7 +49,7 @@ interface AlertItem {
 
 /* Pages that show the shared search bar */
 const SEARCH_PAGES: Record<string, string> = {
-  "/news": "财经新闻", "/market": "全球行情", "/watchlist": "我的自选", "/funds": "基金", "/holdings": "我的持仓",
+  "/news": "智能资讯中心", "/market": "全球行情", "/watchlist": "我的自选", "/funds": "基金研究中心", "/holdings": "我的持仓",
 };
 
 function AppLayout() {
@@ -83,7 +83,7 @@ function AppLayout() {
   useEffect(() => {
     const poll = async () => {
       try {
-        const items = await getWatchlist();
+        const items = (await getWatchlist()).filter((item: { market: string }) => item.market !== "fund");
         if (items.length === 0) return;
         const quotes = await getWatchlistQuotes(items);
         const now = Date.now();
@@ -261,7 +261,7 @@ function AppLayout() {
 
           {/* Page content area (flex: 1, overflow auto) — animated on route change */}
           <div
-            key={location.pathname + location.search}
+            key={location.pathname + (location.pathname === "/funds" ? query.get("code") || "" : location.search)}
             className="apple-fade-in desk-content"
             style={{ flex: 1, display: "flex", flexDirection: "column", overflow: "hidden" }}
           >
@@ -275,7 +275,8 @@ function AppLayout() {
               <Route path="/market" element={<MarketPage onSelectIndex={handleSelectIndex} />} />
               <Route path="/watchlist" element={<WatchlistPage onSelectStock={handleSearchSelect} alertThreshold={alertThreshold} includeIndex={includeIndex} />} />
               <Route path="/funds" element={<FundPage />} />
-              <Route path="/holdings" element={<HoldingsPage />} />
+              <Route path="/holdings" element={<HoldingsPage
+                onOpenWatch={isMobile ? undefined : () => { setUnread(false); setPanel("live"); }} />} />
               <Route path="/settings" element={<div className="desk-settings"><SettingsPage /></div>} />
               <Route path="/user" element={<div className="desk-settings"><UserCenterPage /></div>} />
               <Route path="*" element={<Navigate to="/home" replace />} />

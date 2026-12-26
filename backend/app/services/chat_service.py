@@ -10,11 +10,13 @@ from typing import Optional, AsyncGenerator
 from sqlalchemy.orm import Session
 
 from .stock_data import search_stocks, get_realtime_quote, get_kline_data, get_market_indices, get_intraday
+from .fund_data import FundDataError, get_fund_nav
+from .fund_disclosures import get_fund_holdings
 from .ai_analysis import build_indicator_summary, summarize_kline, get_analysis
 from .technical import calc_all_indicators
 from .retrieval import build_context_prompt
 from .memory import store_memory
-from .portfolio_service import build_portfolio_context
+from .portfolio_service import build_portfolio_context, prepare_portfolio_report
 from ..prompts import detect_engine, load_prompt
 from ..services.user_profile_service import build_profile_context as _build_profile
 from ..config import SELF_CHECK_ENABLED, SELF_CHECK_MIN_CHARS
@@ -660,14 +662,48 @@ async def chat_agent_stream(
     def _status(message: str) -> str:
         return f"data: {json.dumps({'status': message}, ensure_ascii=False)}\n\n"
 
+    portfolio_review = bool(report and report.get("kind") == "portfolio")
+    news_review = bool(report and report.get("kind") == "news")
+    fund_review = bool(report and report.get("kind") == "fund")
     if not DEEPSEEK_API_KEY:
-        yield _sse_chunk("AI 服务暂时不可用，请稍后再试", "stop")
+        yield 'data: {"error":"AI 服务暂时不可用，请稍后再试"}\n\n'
         yield _sse_done()
         return
 
     system_prompt = AGENT_SYSTEM_PROMPT
     report_meta = None
-    if report:
+    if fund_review:
+        yield _status("正在核对净值和披露日期…")
+        try:
+            nav = await asyncio.to_thread(get_fund_nav, report["code"])
+        except FundDataError:
+            yield 'data: {"error":"缺少可核对的净值，未生成诊断。"}\n\n'
+            yield _sse_done()
+            return
+        holdings = await asyncio.to_thread(get_fund_holdings, report["code"])
+        snapshot = {k: v for k, v in nav.items() if k != "nav_history"}
+        snapshot["holdings"] = holdings
+        system_prompt = load_prompt("fund_review")
+        user_message = "请解读该基金公开数据。\n" + json.dumps(snapshot, ensure_ascii=False, allow_nan=False)
+        conversation_history = []
+        yield _status("正在解读基金表现和风险…")
+    elif news_review:
+        system_prompt = load_prompt("news_review")
+        user_message = "请解读这则新闻材料。\n" + json.dumps(report, ensure_ascii=False)
+        conversation_history = []
+        yield _status("正在梳理事件和待核实信息…")
+    elif portfolio_review:
+        yield _status("正在核对仓位与历史数据…")
+        snapshot = await asyncio.to_thread(prepare_portfolio_report, user_id) if user_id is not None else None
+        if not snapshot:
+            yield 'data: {"error":"暂无可分析的持仓，请刷新持仓页。"}\n\n'
+            yield _sse_done()
+            return
+        system_prompt = load_prompt("portfolio_review")
+        user_message = "请解读这份持仓风险摘要。\n" + json.dumps(snapshot, ensure_ascii=False, allow_nan=False)
+        conversation_history = []
+        yield _status("正在解读持仓风险…")
+    elif report:
         yield _status("正在核对日、周、月线与财务数据…")
         report_meta = await prepare_report(**report)
         evidence = report_meta["evidence"]
@@ -725,7 +761,7 @@ async def chat_agent_stream(
                     "messages": messages,
                     **({} if report else {"tools": AGENT_TOOLS}),
                     "temperature": 0.4,
-                    "max_tokens": MAX_ANSWER_TOKENS,
+                    "max_tokens": 800 if portfolio_review or news_review or fund_review else MAX_ANSWER_TOKENS,
                     "stream": True,
                 },
                 timeout=AGENT_TIMEOUT_SECONDS,

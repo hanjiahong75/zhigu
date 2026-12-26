@@ -35,17 +35,32 @@ class SearchTests(unittest.TestCase):
         directory.assert_not_called()
 
     @patch.object(stocks, "get_realtime_quote", return_value={"name": "平安银行"})
-    @patch.object(stocks.ak, "stock_news_em")
+    @patch.object(stocks.requests, "get")
     def test_news_filters_unrelated_symbols_and_invalid_urls(self, feed, quote_api):
-        feed.return_value = stocks.pd.DataFrame([
-            {"新闻标题": title, "新闻链接": url, "发布时间": "2025-01-02 10:30:00"}
-            for title, url in [("平安银行年报", "https://example.com/a"),
-                               ("上证指数", "https://example.com/b"), ("平安银行", "invalid")]
-        ])
+        rows = [{"title": title, "code": code, "date": "2025-01-02 10:30:00", "content": "<em>公告摘要</em>"}
+                for title, code in [("平安银行年报", "12345"), ("上证指数", "12346"), ("平安银行", "invalid")]]
+        feed.return_value.text = "news(" + json.dumps({"result": {"cmsArticleWebOld": rows}}) + ")"
         news = stocks.get_stock_news.__wrapped__("000001", "sz")
-        feed.assert_called_once_with(symbol="平安银行")
+        self.assertEqual(json.loads(feed.call_args.kwargs["params"]["param"])["keyword"], "平安银行")
         self.assertEqual([n["title"] for n in news], ["平安银行年报"])
         self.assertEqual(news[0]["published_at"], "2025-01-02T02:30:00+00:00")
+        self.assertEqual(news[0]["intro"], "公告摘要")
+        self.assertEqual(news[0]["url"], "https://finance.eastmoney.com/a/12345.html")
+
+    @patch.object(stocks.requests, "get")
+    def test_news_paging_uses_source_size_and_distinguishes_failures(self, feed):
+        rows = [{"title": title, "url": url, "ctime": "1717200000"} for title, url in
+                [("市场动态", "https://example.com/story"), ("无效", "javascript:alert(1)")]]
+        feed.return_value.json.return_value = {"result": {"total": "3", "data": rows}}
+        page = stocks.get_news.__wrapped__(1, 2)
+        self.assertTrue(page["has_more"])
+        self.assertEqual(len(page["news"]), 1)
+        self.assertIn("+00:00", page["news"][0]["published_at"])
+        feed.return_value.json.return_value = {"result": {"data": []}}
+        self.assertFalse(stocks.get_news.__wrapped__(2, 2)["has_more"])
+        feed.return_value.json.return_value = {"error": "missing"}
+        with self.assertRaises(RuntimeError):
+            stocks.get_news.__wrapped__(1, 2)
 
 
 class QuoteTests(unittest.TestCase):

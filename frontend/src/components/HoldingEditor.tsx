@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Alert, Button, Checkbox, Image, Input, InputNumber, Modal, Segmented, Upload } from "antd";
 import { CloudUploadOutlined, DeleteOutlined } from "@ant-design/icons";
-import { getStockQuote, searchFunds, updatePortfolioItems, uploadPortfolioImage } from "../api/client";
+import { getStockIndustry, getStockQuote, searchFunds, updatePortfolioItems, uploadPortfolioImage } from "../api/client";
 import type { HoldingInput, PortfolioItem } from "../types";
 
 export const kinds = { stock: "股票", etf: "场内 ETF", fund: "场外基金" };
@@ -32,15 +32,20 @@ function validate(d: Draft) {
 }
 
 function EntryFields({ draft, change }: { draft: Draft; change: (patch: Partial<Draft>) => void }) {
-  const [looking, setLooking] = useState(false);
+  const [looking, setLooking] = useState<"quote" | "industry">();
   const [hint, setHint] = useState("");
   const { asset_type: type, stock_code: code } = draft;
   const fund = type === "fund";
-  async function lookup() {
-    setLooking(true);
+  async function lookup(industry = false) {
+    setLooking(industry ? "industry" : "quote");
     setHint("");
     try {
-      if (fund) {
+      if (industry) {
+        const sector = await getStockIndustry(code);
+        if (!sector) throw new Error();
+        change({ sector });
+        setHint("行业来自东方财富，可手动修改。");
+      } else if (fund) {
         const found = (await searchFunds(code)).find((f: { code: string }) => f.code === code);
         if (!found?.name) throw new Error();
         change({ stock_name: found.name });
@@ -54,7 +59,7 @@ function EntryFields({ draft, change }: { draft: Draft; change: (patch: Partial<
     } catch {
       setHint("暂未查到，请核对代码或手动填写。");
     } finally {
-      setLooking(false);
+      setLooking(undefined);
     }
   }
 
@@ -66,16 +71,16 @@ function EntryFields({ draft, change }: { draft: Draft; change: (patch: Partial<
   }
 
   return <>
-    <Segmented value={type} disabled={looking} options={Object.entries(kinds).map(([value, label]) => ({ value, label }))}
-      onChange={value => { change({ asset_type: value as Kind, replace: false }); setHint(""); }} />
+    <Segmented value={type} disabled={!!looking} options={Object.entries(kinds).map(([value, label]) => ({ value, label }))}
+      onChange={value => { change({ asset_type: value as Kind, sector: "", replace: false }); setHint(""); }} />
     <div className="holding-form-grid">
       <label>代码{fund && "（选填）"}
-        <Input value={code} maxLength={6} disabled={looking} placeholder="六位代码" inputMode="numeric"
-          onChange={e => { change({ stock_code: e.target.value.trim(), replace: false }); setHint(""); }}
-          suffix={<Button type="link" size="small" disabled={!codePattern[type].test(code)} loading={looking}
-            onClick={lookup}>{fund ? "查名称" : "查行情"}</Button>} />
+        <Input value={code} maxLength={6} disabled={!!looking} placeholder="六位代码" inputMode="numeric"
+          onChange={e => { change({ stock_code: e.target.value.trim(), sector: "", replace: false }); setHint(""); }}
+          suffix={<Button type="link" size="small" disabled={!!looking || !codePattern[type].test(code)} loading={looking === "quote"}
+            onClick={() => lookup()}>{fund ? "查名称" : "查行情"}</Button>} />
       </label>
-      <label>名称<Input value={draft.stock_name} maxLength={50} disabled={looking} placeholder="输入名称或通过代码查询"
+      <label>名称<Input value={draft.stock_name} maxLength={50} disabled={!!looking} placeholder="输入名称或通过代码查询"
         onChange={e => change({ stock_name: e.target.value, replace: false })} /></label>
       {fund ? <>
         {number("holding_amount", "持有金额（元）")}
@@ -87,9 +92,15 @@ function EntryFields({ draft, change }: { draft: Draft; change: (patch: Partial<
         {number("quantity", type === "stock" ? "持有数量（股）" : "持有数量（份）", 0)}
         {number("cost_price", "单位成本（元）", 4)}
         {number("current_price", "参考现价（元）", 4)}
-        <p className="holding-hint">优先使用市场报价，其次用昨收价，均缺失时使用录入价。</p>
       </>}
+      <label>行业 / 主题（选填）
+        <Input value={draft.sector ?? ""} maxLength={50} disabled={!!looking} placeholder={fund ? "例如，消费" : "用于统计持仓分布"}
+          onChange={e => change({ sector: e.target.value })}
+          suffix={type === "stock" && <Button type="link" size="small" disabled={!!looking || !codePattern.stock.test(code)}
+            loading={looking === "industry"} onClick={() => lookup(true)}>查行业</Button>} />
+      </label>
     </div>
+    {!fund && <p className="holding-hint">优先使用市场报价，其次用昨收价，均缺失时使用录入价。</p>}
     {hint && <div className="holding-hint" role="status">{hint}</div>}
   </>;
 }
@@ -140,7 +151,7 @@ export default function HoldingEditor({ mode, items, cancel, saved }: {
           || (match && !d.replace && "请核对已有持仓");
         if (issue) throw new Error((importing ? "第 " + (i + 1) + " 条，" : "") + issue);
         const base = { id: d.id ?? match?.id, asset_type: d.asset_type, stock_name: d.stock_name.trim(),
-          stock_code: d.stock_code || match?.stock_code || "", sector: d.sector || match?.sector || "" };
+          stock_code: d.stock_code || match?.stock_code || "", sector: d.sector?.trim() || match?.sector || "" };
         return d.asset_type === "fund"
           ? { ...base, holding_amount: d.holding_amount, cost_amount: d.cost_amount,
               daily_return: d.daily_return, daily_date: d.daily_return != null ? d.daily_date : null }

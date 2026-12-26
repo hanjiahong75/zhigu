@@ -6,8 +6,9 @@ from sqlalchemy.orm import Session
 
 from .stock_data import (
     search_stocks, get_realtime_quote, get_kline_data, get_market_indices,
-    verify_kline_consistency,
+    verify_kline_consistency, get_stock_news,
 )
+from .stock_financials import is_a_share
 from .technical import calc_all_indicators
 from .signal_service import compute_signal
 from .retrieval import build_context_prompt
@@ -127,7 +128,7 @@ AGENT_TOOLS = [
         "type": "function",
         "function": {
             "name": "get_portfolio_risk",
-            "description": "获取持仓风险指标：夏普比率、最大回撤",
+            "description": "根据当前持仓模拟历史最大回撤、年化波动率和夏普比率，返回覆盖范围和样本区间",
             "parameters": {
                 "type": "object",
                 "properties": {},
@@ -341,28 +342,18 @@ AGENT_SYSTEM_PROMPT = """你是"知股"，一位专业、严谨的A股智能投�
 
 
 def _search_stock_news_impl(code: str, max_results: int = 5) -> list[dict]:
-    """Search for stock-related news using akshare (eastmoney source)."""
-    try:
-        import akshare as ak
-        # stock_news_em takes plain code like "300308", not "SZ300308"
-        code_plain = code.replace("SZ", "").replace("SH", "").replace("sz", "").replace("sh", "")
-        df = ak.stock_news_em(symbol=code_plain)
-        if df is None or df.empty:
-            return []
-
-        results = []
-        for _, row in df.head(max_results).iterrows():
-            results.append({
-                "title": str(row.get("新闻标题", "")),
-                "snippet": str(row.get("新闻内容", ""))[:300],
-                "source": str(row.get("文章来源", "")),
-                "time": str(row.get("发布时间", "")),
-                "url": str(row.get("新闻链接", "")),
-            })
-        return results
-    except Exception as e:
-        logger.error(f"News search failed: {e}")
+    """与资讯中心共用核对过公司名的沪深个股新闻。"""
+    symbol = code.lower()
+    market = symbol[:2] if symbol.startswith(("sh", "sz")) else ("sh" if symbol.startswith("6") else "sz")
+    number = symbol.removeprefix(market)
+    if not is_a_share(number, market):
         return []
+    try:
+        rows = get_stock_news(number, market)
+    except RuntimeError:
+        return []
+    return [{"title": row["title"], "snippet": row["intro"][:300], "source": row["source"],
+             "time": row["published_at"], "url": row["url"]} for row in rows[:max_results]]
 
 
 def execute_tool(tool_name: str, arguments: dict, *, user_id: int | None = None) -> str:
@@ -490,6 +481,9 @@ def execute_tool(tool_name: str, arguments: dict, *, user_id: int | None = None)
             for item in portfolio["items"]:
                 items.append({
                     "name": item.get("stock_name", ""),
+                    "id": item["id"],
+                    "market": item["market"],
+                    "sector": item["sector"],
                     "code": item.get("stock_code", ""),
                     "asset_type": item.get("asset_type", "stock"),
                     "quantity": item.get("quantity", 0),
@@ -505,6 +499,9 @@ def execute_tool(tool_name: str, arguments: dict, *, user_id: int | None = None)
                 "total_value": portfolio.get("total_value", 0),
                 "total_profit": portfolio.get("total_profit", 0),
                 "total_profit_pct": portfolio.get("total_profit_pct", 0),
+                "concentration": portfolio["diagnosis"]["concentration"],
+                "sectors": portfolio["diagnosis"]["sectors"],
+                "unclassified_pct": portfolio["diagnosis"]["unclassified_pct"],
                 "items": items,
             }, ensure_ascii=False)
 

@@ -33,6 +33,57 @@ class ChatStreamTests(unittest.IsolatedAsyncioTestCase):
             yield b"data: " + json.dumps({"choices": [{"delta": delta}]}).encode()
         yield b"data: [DONE]"
 
+    async def test_portfolio_review_is_one_summary_without_tools_or_past_messages(self):
+        self.rounds = [[{"content": "解读" * 80}]]
+        with patch.object(chat, "prepare_portfolio_report", return_value={"count": 3}) as prepare:
+            frames = [s async for s in chat.chat_agent_stream(
+                "当前请求", conversation_history=[{"role": "user", "content": "历史金额"}],
+                report={"kind": "portfolio"}, user_id=7)]
+        prepare.assert_called_once_with(7)
+        self.assertEqual(len(self.requests), 1)
+        self.assertNotIn("tools", self.requests[0])
+        self.assertNotIn("历史金额", str(self.requests[0]))
+        self.assertIn('"count": 3', self.requests[0]["messages"][-1]["content"])
+        self.assertTrue(any(frame.startswith(":__meta__") for frame in frames))
+
+    async def test_news_review_only_sends_one_article_without_private_context_or_tools(self):
+        self.rounds = [[{"content": "摘要" * 80}]]
+        report = {"kind": "news", "title": "公司公告", "intro": "测试事件", "source": "来源", "published_at": None}
+        with patch.object(chat, "build_portfolio_context") as portfolio:
+            frames = [f async for f in chat.chat_agent_stream("不要转发", db=object(), user_id=1, report=report,
+                       conversation_history=[{"role": "user", "content": "旧记录"}])]
+        portfolio.assert_not_called()
+        self.assertEqual(len(self.requests), 1)
+        request = self.requests[0]
+        self.assertNotIn("tools", request)
+        self.assertNotIn("旧记录", str(request))
+        self.assertNotIn("不要转发", str(request))
+        self.assertIn("测试事件", request["messages"][-1]["content"])
+        self.assertTrue(any(f.startswith(":__meta__") for f in frames))
+
+    async def test_fund_review_uses_public_summary_once(self):
+        self.rounds = [[{"content": "研究摘要" * 50}]]
+        payload = {"code": "110022", "nav_date": "2025-03-31", "nav_history": [{"nav": 999}]}
+        with patch.object(chat, "get_fund_nav", return_value=payload), \
+                patch.object(chat, "get_fund_holdings", return_value={"quarter": "2024-12-31"}), \
+                patch.object(chat, "build_portfolio_context") as private:
+            frames = [s async for s in chat.chat_agent_stream("用户金额", db=object(), user_id=1,
+                      report={"kind": "fund", "code": "110022"})]
+        private.assert_not_called()
+        self.assertEqual(len(self.requests), 1)
+        self.assertNotIn("tools", self.requests[0])
+        content = self.requests[0]["messages"][-1]["content"]
+        self.assertNotIn("用户金额", content)
+        self.assertNotIn("nav_history", content)
+        self.assertIn("2024-12-31", content)
+        self.assertTrue(any(s.startswith(":__meta__") for s in frames))
+
+    async def test_no_holdings_skips_model(self):
+        with patch.object(chat, "prepare_portfolio_report", return_value=None):
+            frames = [s async for s in chat.chat_agent_stream("诊断", report={"kind": "portfolio"}, user_id=1)]
+        self.assertIn("暂无可分析的持仓", "".join(frames))
+        self.assertEqual(self.requests, [])
+
     async def test_first_text_is_forwarded_before_next_fragment(self):
         def fragments():
             yield {"content": "第一段"}

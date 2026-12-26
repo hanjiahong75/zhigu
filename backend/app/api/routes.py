@@ -7,12 +7,13 @@ from typing import Literal
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 from ..models.database import get_db, SessionLocal
-from ..models.stock import WatchlistItem, AnalysisCache, ChatThread, ChatMessage, ChatThreadWatch, PortfolioItem, User, RecentResearch
+from ..models.stock import WatchlistItem, AnalysisCache, ChatThread, ChatMessage, ChatThreadWatch, Portfolio, PortfolioItem, User, RecentResearch
 from ..services.stock_data import (
     search_stocks, get_realtime_quote, get_batch_quotes, get_kline_data, get_market_indices, get_intraday,
     get_news, get_stock_news, search_funds, get_fund_nav, get_fund_recommendations, get_fund_holdings,
-    get_global_indices, verify_kline_consistency,
+    get_global_indices, verify_kline_consistency, get_stock_industry,
 )
+from ..services.fund_data import FundDataError
 from ..services.stock_financials import get_stock_financials, is_a_share
 from ..services.ai_analysis import get_analysis, summarize_kline
 from ..services.technical import calc_all_indicators
@@ -34,7 +35,7 @@ from ..services.global_data import (
 )
 from ..services.global_symbols import search_popular
 from ..services.portfolio_service import (
-    recognize_portfolio, remove_portfolio_item, get_portfolio_with_prices, calc_portfolio_risk,
+    recognize_portfolio, remove_portfolio_item, holding_market, get_portfolio_with_prices, calc_portfolio_risk,
     build_portfolio_context, save_portfolio_items, delete_portfolio, calc_portfolio_diagnosis
 )
 from ..config import DEEPSEEK_API_KEY
@@ -106,8 +107,27 @@ class ChatRequest(BaseModel):
     thread_id: str = ""
 
 
+class PortfolioReport(BaseModel):
+    kind: Literal["portfolio"]
+
+
+class FundReport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["fund"]
+    code: str = Field(pattern=r"^[0-9]{6}$")
+
+
+class NewsReport(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    kind: Literal["news"]
+    title: str = Field(min_length=1, max_length=250)
+    intro: str = Field(default="", max_length=600)
+    source: str = Field(max_length=80)
+    published_at: str | None = Field(default=None, max_length=40)
+
+
 class StreamRequest(ChatRequest):
-    report: ReportStock | None = None
+    report: NewsReport | FundReport | ReportStock | PortfolioReport | None = None
 
 
 class WatchRequest(BaseModel):
@@ -225,32 +245,65 @@ def api_stock_news(code: str, market: str):
 
 
 @router.get('/news')
-async def api_news(page: int = Query(1, ge=1), limit: int = Query(20, ge=1, le=50)):
-    """Get financial news from Sina Finance."""
-    return get_news(page=page, limit=limit)
+def api_news(page: int = Query(1, ge=1), limit: int = Query(20, ge=1, le=50)):
+    try:
+        return get_news(page, limit)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="市场资讯源暂时不可用") from exc
+
+
+@router.get('/news/interests')
+def api_news_interests(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """只返回匹配资讯需要的标的信息，不查询价格或返回持仓金额。"""
+    symbols = {}
+
+    def add(market, code, name, group):
+        market = market.lower()
+        key = (market, code or name)
+        item = symbols.setdefault(key, {"code": code, "market": market, "name": name,
+                                       "watchlist": False, "holding": False,
+                                       "targeted": is_a_share(code, market)})
+        item[group] = True
+
+    for item in api_watchlist(db, current_user):
+        add(item["market"], item["code"], item["name"], "watchlist")
+    rows = db.query(PortfolioItem).join(Portfolio).filter(Portfolio.user_id == current_user.id)
+    for row in rows:
+        add(holding_market(row), row.stock_code or "", row.stock_name, "holding")
+    return list(symbols.values())
+
+
+def _fund_query(loader, *args):
+    try:
+        return loader(*args)
+    except FundDataError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
 
 @router.get('/funds/search')
-async def api_fund_search(keyword: str = Query('', min_length=1)):
-    """Search OTC funds by code, name, or pinyin."""
-    return search_funds(keyword)
+def api_fund_search(keyword: str = Query('', min_length=1, max_length=80)):
+    return _fund_query(search_funds, keyword)
+
 
 @router.get('/funds/nav')
-async def api_fund_nav(code: str = Query(..., min_length=6)):
-    """Get fund NAV history and period returns."""
-    result = get_fund_nav(code)
-    if "error" in result:
-        raise HTTPException(status_code=404, detail=result["error"])
-    return result
+def api_fund_nav(code: str = Query(..., pattern=r"^[0-9]{6}$")):
+    return _fund_query(get_fund_nav, code)
+
 
 @router.get('/funds/recommend')
-async def api_fund_recommend():
-    """Get fund recommendations across 5 categories (Agent-curated, randomized top performers)."""
-    return get_fund_recommendations()
+def api_fund_recommend():
+    return _fund_query(get_fund_recommendations)
+
 
 @router.get('/funds/holdings')
-async def api_fund_holdings(code: str = Query(..., min_length=6)):
-    """Get latest quarter stock holdings and industry allocation."""
+def api_fund_holdings(code: str = Query(..., pattern=r"^[0-9]{6}$")):
     return get_fund_holdings(code)
+
+
+@router.get('/stock-industry')
+def api_stock_industry(code: str = Query(..., pattern=r"^(00|30|60|68)[0-9]{4}$")):
+    return {"sector": get_stock_industry(code)}
+
 
 @router.get('/quote')
 def api_quote(code: str = Query(...), market: str = Query('sz'), allow_pre_close: bool = False):
@@ -471,6 +524,8 @@ async def api_chat_stream(req: StreamRequest, db: Session = Depends(get_db),
         raise HTTPException(status_code=400, detail='Message cannot be empty')
 
     user_id = get_current_user(creds, db).id
+    if isinstance(req.report, (PortfolioReport, NewsReport, FundReport)) and req.thread_id:
+        raise HTTPException(status_code=400, detail="请新建独立对话进行解读")
     thread_id = req.thread_id
     if not thread_id:
         thread_id = str(uuid.uuid4())
@@ -569,7 +624,7 @@ async def api_chat_stream(req: StreamRequest, db: Session = Depends(get_db),
                     stock_data=stock_data_json,
                 )
                 db.add(assistant_msg)
-                if req.report and msg_type == "stock":
+                if isinstance(req.report, ReportStock) and msg_type == "stock":
                     db.flush()
                     _record_research(db, user_id, req.report.market, req.report.code,
                                      assistant_msg.stock_name or req.report.code, assistant_msg.id)
@@ -1127,6 +1182,34 @@ def api_remove_portfolio_item(item_id: int, db: Session = Depends(get_db),
     if not remove_portfolio_item(db, item_id, user_id=current_user.id):
         raise HTTPException(status_code=404, detail="未找到该持仓")
     return {"ok": True}
+
+
+@router.post('/portfolio/items/{item_id}/watch')
+def api_watch_holding(item_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    item = db.query(PortfolioItem).join(Portfolio).filter(
+        Portfolio.user_id == current_user.id, PortfolioItem.id == item_id).first()
+    if not item:
+        raise HTTPException(status_code=404, detail="未找到该持仓")
+    if item.asset_type not in ("stock", "etf"):
+        raise HTTPException(status_code=400, detail="场外基金不支持盘中盯盘")
+
+    code, name = item.stock_code, item.stock_name
+    market = holding_market(item)
+    # 优先打开本人已有的盯盘，不重复注册或触发模型。
+    threads = db.query(ChatThread).filter(ChatThread.user_id == current_user.id)
+    existing = threads.join(ChatThreadWatch, ChatThreadWatch.thread_id == ChatThread.id).filter(
+        ChatThreadWatch.market == market, ChatThreadWatch.code == code).first()
+    if existing:
+        return {"thread_id": existing.id, "added": False}
+    thread = threads.filter(ChatThread.title == "持仓盯盘").first()
+    if not thread:
+        thread = ChatThread(id=str(uuid.uuid4()), title="持仓盯盘", user_id=current_user.id)
+        db.add(thread)
+        db.commit()
+    result = register_watch(thread.id, code, market, name)
+    if result.get("error"):
+        raise HTTPException(status_code=409, detail=result["error"])
+    return {"thread_id": thread.id, "added": True}
 
 
 @router.get('/portfolio/risk')

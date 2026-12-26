@@ -9,8 +9,8 @@ const items = [
   { path: "/market", label: "行情", icon: <LineChartOutlined /> },
   { path: "/watchlist", label: "自选", icon: <StarOutlined /> },
   { path: "/funds", label: "基金", icon: <PieChartOutlined /> },
-  { path: "/holdings", label: "持有", icon: <WalletOutlined /> },
-  { path: "/news", label: "新闻", icon: <ReadOutlined /> },
+  { path: "/holdings", label: "持仓", icon: <WalletOutlined /> },
+  { path: "/news", label: "资讯", icon: <ReadOutlined /> },
 ];
 
 interface Props {

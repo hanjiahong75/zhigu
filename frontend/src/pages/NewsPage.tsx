@@ -1,188 +1,213 @@
-import { useState, useEffect } from "react";
-import { Spin, Skeleton, Typography, Tag, Empty } from "antd";
-import { LinkOutlined, ClockCircleOutlined, ReloadOutlined } from "@ant-design/icons";
-import { getNews } from "../api/client";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Link } from "react-router-dom";
+import { Button, Empty, Input, Segmented, Select, Skeleton, Tooltip } from "antd";
+import { ArrowLeftOutlined, ArrowUpOutlined, LinkOutlined, ReloadOutlined, SearchOutlined } from "@ant-design/icons";
+import { getNews, getNewsInterests, getStockInfo, type NewsInterest, type NewsItem } from "../api/client";
+import BriefReview from "../components/BriefReview";
+import "./news.css";
 
-const { Text } = Typography;
+const channels = [
+  { value: "market", label: "市场快讯" }, { value: "watchlist", label: "我的自选" }, { value: "holding", label: "我的持仓" },
+] as const;
+type Channel = typeof channels[number]["value"];
+type Story = NewsItem & { symbols: NewsInterest[] };
+const batch = 4;
+const keyOf = (s: NewsInterest) => s.market + ":" + (s.code || s.name);
+const dateTime = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
+});
 
-interface NewsItem {
-  title: string;
-  url: string;
-  intro: string;
-  ctime: string;
-  source: string;
+function stamp(item: NewsItem) {
+  return item.published_at ? dateTime.format(new Date(item.published_at)) : "时间未知";
+}
+
+function combine(market: NewsItem[], interests: NewsInterest[], direct: Record<string, NewsItem[] | null>) {
+  const stories = new Map<string, Story>();
+  const titles = new Map<string, Story>();
+  function add(item: NewsItem, owner?: NewsInterest) {
+    const url = item.url.split("#")[0];
+    const title = (item.published_at?.slice(0, 10) || "") + item.title.replace(/\s+/g, "");
+    const existing = stories.get(url) || titles.get(title);
+    const story = existing || { ...item, symbols: [] };
+    if (!existing) {
+      stories.set(url, story);
+      titles.set(title, story);
+    }
+    const text = item.title + " " + item.intro;
+    for (const symbol of interests) {
+      const name = symbol.name.trim();
+      if (symbol !== owner && (name.length < 2 || /^\d+$/.test(name) || !text.includes(name))) continue;
+      if (!story.symbols.includes(symbol)) story.symbols.push(symbol);
+    }
+  }
+  market.forEach(item => add(item));
+  for (const s of interests) direct[keyOf(s)]?.forEach(item => add(item, s));
+  return [...stories.values()].sort((a, b) => (b.published_at || "").localeCompare(a.published_at || ""));
+}
+
+function Reader({ story, back, select }: { story: Story; back: () => void; select: () => void }) {
+  const { title, intro, source, url, symbols, published_at } = story;
+  return <article className="news-reader" aria-label="资讯详情" onFocusCapture={select}>
+    <button className="news-back" aria-label="返回列表" onClick={back}><ArrowLeftOutlined /> 返回列表</button>
+    <div className="news-byline"><strong>{source}</strong><span>{stamp(story)}</span></div>
+    <h2>{title}</h2>
+    {symbols.length > 0 && <div className="news-links">
+      {symbols.map(s => {
+        const params = new URLSearchParams({ market: s.market, code: s.code, name: s.name });
+        const label = s.holding && s.watchlist ? "自选 · 持仓" : s.holding ? "持仓" : "自选";
+        return s.code ? <Link key={keyOf(s)} to={(s.market === "fund" ? "/funds?" : "/market?") + params}>
+          <span>{label}</span>{s.name}<ArrowUpOutlined rotate={45} />
+        </Link> : <span key={keyOf(s)}>{label} · {s.name}</span>;
+      })}
+    </div>}
+    <p className="news-abstract">{intro && intro !== title ? intro : "来源只提供了标题，请打开原文核实详情。"}</p>
+    <a className="news-original" href={url} target="_blank" rel="noopener noreferrer"><LinkOutlined /> 阅读原文</a>
+    <BriefReview report={{ kind: "news", title, intro, source, published_at }} />
+  </article>;
 }
 
 export default function NewsPage() {
-  const [news, setNews] = useState<NewsItem[]>([]);
-  const [initialLoading, setInitialLoading] = useState(true);
-  const [loadingMore, setLoadingMore] = useState(false);
+  const [channel, setChannel] = useState<Channel>("market");
+  const [interests, setInterests] = useState<NewsInterest[]>([]);
+  const [matching, setMatching] = useState(true);
+  const [interestError, setInterestError] = useState(false);
+  const [market, setMarket] = useState<NewsItem[]>([]);
+  const [direct, setDirect] = useState<Record<string, NewsItem[] | null>>({});
+  const [marketError, setMarketError] = useState(false);
   const [page, setPage] = useState(1);
-  const [hasMore, setHasMore] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-
-  const refreshNews = async () => {
-    setRefreshing(true);
-    setPage(1);
-    setHasMore(true);
-    try {
-      const data = await getNews(1, 20);
-      setNews(data.news || []);
-      if ((data.news || []).length < 20) setHasMore(false);
-    } catch {
-      // keep existing news on refresh failure
-    }
-    setRefreshing(false);
-  };
-
-  const fetchNews = async (pageNum: number) => {
-    try {
-      const data = await getNews(pageNum, 20);
-      const items = data.news || [];
-      if (pageNum === 1) {
-        setNews(items);
-      } else {
-        setNews((prev) => [...prev, ...items]);
-      }
-      if (items.length < 20) setHasMore(false);
-    } catch {
-      if (pageNum === 1) setNews([]);
-    }
-  };
+  const [hasMore, setHasMore] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [revision, setRevision] = useState(0);
+  const [limit, setLimit] = useState(batch);
+  const [filter, setFilter] = useState("");
+  const [query, setQuery] = useState("");
+  const [selected, setSelected] = useState("");
+  const list = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    fetchNews(1).finally(() => setInitialLoading(false));
-  }, []);
+    const controller = new AbortController();
+    setMatching(true);
+    setInterestError(false);
+    getNewsInterests(controller.signal).then(data => {
+      if (!controller.signal.aborted) setInterests(data);
+    }).catch(() => { if (!controller.signal.aborted) setInterestError(true); })
+      .finally(() => { if (!controller.signal.aborted) setMatching(false); });
+    return () => controller.abort();
+  }, [revision]);
 
-  const loadMore = async () => {
-    const nextPage = page + 1;
-    setLoadingMore(true);
-    setPage(nextPage);
-    await fetchNews(nextPage);
-    setLoadingMore(false);
-  };
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setMarketError(false);
+    getNews(page, controller.signal).then(data => {
+      if (controller.signal.aborted) return;
+      setMarket(prev => page === 1 ? data.news : [...prev, ...data.news]);
+      setHasMore(data.has_more);
+    }).catch(() => { if (!controller.signal.aborted) setMarketError(true); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [page, revision]);
 
-  const formatTime = (ctime: string) => {
-    try {
-      const d = new Date(parseInt(ctime) * 1000);
-      return d.toLocaleString("zh-CN", {
-        month: "2-digit", day: "2-digit",
-        hour: "2-digit", minute: "2-digit",
-      });
-    } catch {
-      return ctime;
-    }
-  };
+  const members = useMemo(() => interests.filter(s => channel !== "market" && s[channel]), [channel, interests]);
+  const targets = useMemo(() => members.filter(s => s.targeted && (!filter || keyOf(s) === filter)), [members, filter]);
+  const batchTargets = useMemo(() => targets.slice(0, limit), [targets, limit]);
+  const missing = useMemo(() => batchTargets.filter(s => !(keyOf(s) in direct)), [batchTargets, direct]);
+  useEffect(() => {
+    if (!missing.length) return;
+    let active = true;
+    Promise.all(missing.map(async s => {
+      try {
+        const data = await getStockInfo("stock-news", s.code, s.market);
+        return [keyOf(s), "news" in data ? data.news : []] as const;
+      } catch {
+        return [keyOf(s), null] as const;
+      }
+    })).then(rows => {
+      if (active) setDirect(prev => ({ ...prev, ...Object.fromEntries(rows) }));
+    });
+    return () => { active = false; };
+  }, [missing]);
 
-  if (initialLoading) {
-    return (
-      <div style={{ flex: 1, padding: 24 }}>
-        <Skeleton active paragraph={{ rows: 8 }} />
-      </div>
-    );
+  const failures = batchTargets.filter(s => direct[keyOf(s)] === null);
+  const stories = useMemo(() => {
+    const feeds = Object.fromEntries(batchTargets.map(s => [keyOf(s), direct[keyOf(s)]]));
+    return combine(market, interests, feeds);
+  }, [market, interests, direct, batchTargets]);
+  const keyword = query.trim().toLowerCase();
+  const visible = stories.filter(item => {
+    if (channel !== "market" && !item.symbols.some(s => s[channel] && (!filter || keyOf(s) === filter))) return false;
+    return !keyword || [item.title, item.intro, item.source, ...item.symbols.map(s => s.name + " " + s.code)]
+      .some(field => field.toLowerCase().includes(keyword));
+  });
+  const current = visible.find(item => item.url === selected) || visible[0];
+  const busy = loading || matching || missing.length > 0;
+  const personal = channel !== "market";
+  const emptyGroup = personal && !members.length && !interestError;
+
+  function resetSelection() {
+    setSelected("");
+    list.current?.scrollTo(0, 0);
   }
 
-  if (!news.length) {
-    return (
-      <div style={{ display: "flex", justifyContent: "center", alignItems: "center", flex: 1 }}>
-        <Empty description="暂无财经新闻" />
-      </div>
-    );
+  function refresh() {
+    resetSelection();
+    setPage(1);
+    setLimit(batch);
+    setFilter("");
+    setInterests([]);
+    setDirect({});
+    setRevision(n => n + 1);
   }
 
-  return (
-    <div style={{ flex: 1, overflow: "auto", padding: "0" }}>
-      <div style={{
-        display: "flex", alignItems: "center", justifyContent: "space-between",
-        padding: "10px 20px", borderBottom: "1px solid var(--border-color)",
-        position: "sticky", top: 0, zIndex: 10,
-        background: "var(--bg-primary)",
-      }}>
-        <Text strong style={{ fontSize: 14, color: "var(--text-primary)" }}>最新动态</Text>
-        <ReloadOutlined
-          spin={refreshing}
-          style={{ fontSize: 16, color: "var(--text-secondary)", cursor: "pointer" }}
-          onClick={refreshNews}
-        />
-      </div>
-      {news.map((item, i) => (
-        <a
-          key={`${item.ctime}-${i}`}
-          href={item.url}
-          target="_blank"
-          rel="noopener noreferrer"
-          style={{ textDecoration: "none", color: "inherit", display: "block" }}
-        >
-          <div
-            style={{
-              padding: "12px 20px",
-              borderBottom: "1px solid var(--border-color)",
-              cursor: "pointer",
-              transition: "background 0.15s",
-            }}
-            onMouseEnter={(e) => (e.currentTarget.style.background = "var(--bg-hover)")}
-            onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
-          >
-            <div style={{ display: "flex", alignItems: "flex-start", gap: 8, marginBottom: 4 }}>
-              <Text
-                strong
-                style={{
-                  flex: 1,
-                  fontSize: 14,
-                  lineHeight: "22px",
-                  color: "var(--text-primary)",
-                  display: "-webkit-box",
-                  WebkitLineClamp: 2,
-                  WebkitBoxOrient: "vertical",
-                  overflow: "hidden",
-                }}
-              >
-                {item.title}
-              </Text>
-              <LinkOutlined style={{ color: "var(--text-muted)", fontSize: 12, marginTop: 4, flexShrink: 0 }} />
-            </div>
-            {item.intro && (
-              <Text
-                style={{
-                  fontSize: 12,
-                  color: "var(--text-secondary)",
-                  lineHeight: "18px",
-                  display: "-webkit-box",
-                  WebkitLineClamp: 2,
-                  WebkitBoxOrient: "vertical",
-                  overflow: "hidden",
-                  marginBottom: 6,
-                }}
-              >
-                {item.intro}
-              </Text>
-            )}
-            <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-              <Tag style={{ fontSize: 10, margin: 0, color: "var(--text-muted)", background: "var(--bg-secondary)", border: "none" }}>
-                {item.source || "新浪财经"}
-              </Tag>
-              <Text style={{ fontSize: 11, color: "var(--text-muted)", display: "flex", alignItems: "center", gap: 3 }}>
-                <ClockCircleOutlined />
-                {formatTime(item.ctime)}
-              </Text>
-            </div>
-          </div>
-        </a>
-      ))}
-      <div style={{ padding: "16px", textAlign: "center" }}>
-        {loadingMore ? (
-          <Spin size="small" />
-        ) : hasMore ? (
-          <Text
-            style={{ color: "var(--text-muted)", fontSize: 12, cursor: "pointer", userSelect: "none" }}
-            onClick={loadMore}
-          >
-            加载更多
-          </Text>
-        ) : (
-          <Text style={{ color: "var(--text-muted)", fontSize: 12 }}>没有更多了</Text>
-        )}
+  return <section className="news-center">
+    <div className="news-bar">
+      <Segmented options={[...channels]} value={channel} onChange={value => {
+        setChannel(value); setFilter(""); setLimit(batch); setQuery(""); resetSelection();
+      }} />
+      <div className="news-tools">
+        {personal && !!members.length && <Select aria-label="筛选标的" className="news-select" value={filter}
+          onChange={value => { setFilter(value); resetSelection(); }} showSearch optionFilterProp="label"
+          options={[{ value: "", label: "全部标的" }, ...members.map(s => ({ value: keyOf(s), label: s.name + " " + s.code }))]} />}
+        <Input prefix={<SearchOutlined />} placeholder="搜索已加载资讯" allowClear value={query}
+          onChange={e => { setQuery(e.target.value); resetSelection(); }} />
+        <Tooltip title="刷新资讯"><Button type="text" shape="circle" aria-label="刷新资讯" disabled={busy}
+          icon={<ReloadOutlined spin={busy} />} onClick={refresh} /></Tooltip>
       </div>
     </div>
-  );
+    <div className={"news-workspace" + (selected && current ? " is-reading" : "")}>
+      <div className="news-list" ref={list} aria-label="资讯列表">
+        {(marketError || interestError || failures.length > 0) && <div className="news-notice" role="alert">
+          {marketError && (market.length ? "未能获取新快讯，保留已加载内容。" : "市场快讯加载失败。")}{interestError && "自选与持仓加载失败。"}
+          {failures.length > 0 && failures.map(s => s.name).join("、") + "的个股资讯暂不可用。"}
+          <Button type="link" size="small" onClick={refresh}>重试</Button>
+        </div>}
+        {personal && !emptyGroup && !interestError && <div className="news-note">
+          {targets.length > 0 && "个股新闻 · " + batchTargets.length + " / " + targets.length + " 只沪深 A 股"}
+          {members.some(s => !s.targeted && (!filter || keyOf(s) === filter)) &&
+            (targets.length ? "，其他品种按名称匹配快讯" : "按标的名称匹配市场快讯")}
+        </div>}
+        {visible.map(item => <button type="button" className="news-row" key={item.url}
+          aria-current={item === current} onClick={() => setSelected(item.url)}>
+          <div className="news-meta"><time>{stamp(item)}</time><span>{item.source}</span>
+            {item.symbols.some(s => s.holding) && <b>持仓</b>}
+            {item.symbols.some(s => s.watchlist) && <b>自选</b>}
+          </div>
+          <strong>{item.title}</strong>
+        </button>)}
+        {!visible.length && (busy ? <Skeleton active paragraph={{ rows: 6 }} /> :
+          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={emptyGroup
+            ? (channel === "holding" ? "暂未录入持仓" : "暂未添加自选") : "当前列表没有匹配的资讯"}>
+            {emptyGroup && <Link to={channel === "holding" ? "/holdings" : "/watchlist"}>
+              {channel === "holding" ? "前往持仓" : "前往自选"}
+            </Link>}
+          </Empty>)}
+        {!emptyGroup && <div className="news-more">
+          {targets.length > limit && <Button type="link" disabled={busy} onClick={() => setLimit(n => n + batch)}>检索更多个股</Button>}
+          {hasMore && !marketError && <Button type="link" disabled={busy} onClick={() => setPage(n => n + 1)}>加载更多快讯</Button>}
+        </div>}
+      </div>
+      {current ? <Reader key={current.url} story={current} back={resetSelection} select={() => setSelected(current.url)} />
+        : <div className="news-placeholder">{busy ? "正在整理资讯…" : "选择资讯，查看摘要和 AI 解读"}</div>}
+    </div>
+  </section>;
 }

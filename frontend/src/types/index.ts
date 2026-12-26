@@ -122,14 +122,18 @@ export interface Portfolio {
   total_profit: number;
   total_profit_pct: number | null;
   total_daily_return: number | null;
+  diagnosis?: DiagnosisData;
 }
 
 export interface DiagnosisItem {
+  id: number;
+  market: PortfolioItem["market"];
+  sector: string;
   stock_code: string;
   stock_name: string;
   asset_type: string;
   weight_pct: number;
-  profit_pct: number;
+  profit_pct: number | null;
   change_today: number | null;
   signal: "green" | "yellow" | "red" | "grey";
   reason: string;
@@ -143,7 +147,21 @@ export interface DiagnosisData {
     warning: string | null;
   } | null;
   items: DiagnosisItem[];
+  sectors: { name: string; count: number; weight_pct: number }[];
+  unclassified_pct: number | null;
   summary: string;
+}
+
+export interface PortfolioRisk {
+  sharpe_ratio: number | null;
+  max_drawdown: number | null;
+  annual_volatility: number | null;
+  covered_ids: number[];
+  excluded: { id: number; reason: string }[];
+  trading_days: number;
+  message: string | null;
+  start_date: string | null;
+  end_date: string | null;
 }
 
 export interface UserProfile {

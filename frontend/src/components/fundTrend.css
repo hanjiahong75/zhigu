@@ -1,0 +1,9 @@
+.ft-trend { min-width: 0; font-variant-numeric: tabular-nums; }
+.ft-controls, .ft-stat { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.ft-controls { justify-content: space-between; margin-bottom: 16px; }
+.ft-stat { margin: 6px 0; font-size: 14px; }
+.ft-stat strong { flex: 1; font-weight: 550; min-width: 135px; }
+.ft-stat span { min-width: 126px; text-align: right; }
+.ft-chart { height: clamp(238px, 31vh, 365px); margin: 14px 0; }
+.ft-trend small, .ft-trend p { font-size: 13px; color: var(--text-muted); }
+.ft-trend p { padding: 48px 0; text-align: center; }

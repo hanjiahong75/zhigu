@@ -1,5 +1,5 @@
 ;
-import type { StockQuote, KlineItem, HoldingInput, Portfolio } from "../types";
+import type { StockQuote, KlineItem, HoldingInput, Portfolio, PortfolioRisk } from "../types";
 import { apiAuth } from "./auth";
 
 const GLOBAL_MARKETS = ["kr", "jp", "us", "hk"];
@@ -97,10 +97,29 @@ export interface Financials {
   valuation: { pe_ttm: number | null; pb: number | null; date: string | null };
 }
 
+export interface NewsItem {
+  title: string;
+  intro: string;
+  source: string;
+  published_at: string | null;
+  url: string;
+}
+
+export interface NewsInterest {
+  name: string;
+  code: string;
+  market: string;
+  watchlist: boolean;
+  holding: boolean;
+  targeted: boolean;
+}
+
 export interface StockNews {
   supported: boolean;
-  news: { title: string; source: string; published_at: string | null; url: string }[];
+  news: NewsItem[];
 }
+
+export type BriefRequest = { kind: "portfolio" } | { kind: "fund"; code: string } | ({ kind: "news" } & Omit<NewsItem, "url">);
 
 export async function getStockInfo(section: "financials" | "stock-news", code: string, market: string): Promise<Financials | StockNews> {
   const params = new URLSearchParams({ code, market });
@@ -276,7 +295,7 @@ export async function sendChatMessageStream(
   threadId = "",
   handlers: ChatStreamHandlers = {},
   signal?: AbortSignal,
-  report?: { code: string; market: "sh" | "sz" },
+  report?: { code: string; market: "sh" | "sz" } | BriefRequest,
 ) {
   const resp = await apiAuth("/chat/stream", {
     method: "POST",
@@ -474,9 +493,24 @@ export async function removePortfolioItem(id: number) {
   if (!resp.ok) throw new Error("移除失败，请刷新后重试");
 }
 
-export async function getPortfolioRisk() {
-  const resp = await apiAuth("/portfolio/risk");
-  if (!resp.ok) return { sharpe_ratio: null, max_drawdown: null };
+export async function getStockIndustry(code: string): Promise<string> {
+  const resp = await fetch(API_BASE + "/stock-industry?code=" + encodeURIComponent(code));
+  if (!resp.ok) throw new Error("行业查询失败");
+  return (await resp.json()).sector;
+}
+
+export async function watchHolding(id: number): Promise<{ thread_id: string; added: boolean }> {
+  const resp = await apiAuth("/portfolio/items/" + id + "/watch", { method: "POST" });
+  if (!resp.ok) {
+    const err = await resp.json().catch(() => null);
+    throw new Error(err?.detail || "加入盯盘失败");
+  }
+  return resp.json();
+}
+
+export async function getPortfolioRisk(signal?: AbortSignal): Promise<PortfolioRisk> {
+  const resp = await apiAuth("/portfolio/risk", { signal });
+  if (!resp.ok) throw new Error("获取历史风险失败");
   return resp.json();
 }
 
@@ -492,44 +526,71 @@ export async function deletePortfolio() {
   return resp.json();
 }
 
-export async function getNews(page = 1, limit = 20) {
-  return cached(`news:${page}:${limit}`, 120, async () => {
-    const resp = await fetch(`${API_BASE}/news?page=${page}&limit=${limit}`);
-    if (!resp.ok) return { news: [], total: 0 };
-    return resp.json();
-  });
+export async function getNews(page: number, signal?: AbortSignal): Promise<{ news: NewsItem[]; has_more: boolean }> {
+  const resp = await fetch(API_BASE + "/news?page=" + page + "&limit=20", { signal });
+  if (!resp.ok) throw new Error("市场资讯暂时不可用");
+  return resp.json();
 }
 
-export async function searchFunds(keyword: string) {
-  return cached(`fs:${keyword}`, 300, async () => {
-    const resp = await fetch(`${API_BASE}/funds/search?keyword=${encodeURIComponent(keyword)}`);
-    if (!resp.ok) return [];
-    return resp.json();
-  });
+export async function getNewsInterests(signal?: AbortSignal): Promise<NewsInterest[]> {
+  const resp = await apiAuth("/news/interests", { signal, cache: "no-store" });
+  if (!resp.ok) throw new Error("暂时无法读取自选和持仓");
+  return resp.json();
 }
 
-export async function getFundNav(code: string) {
-  return cached(`fn:${code}`, 300, async () => {
-    const resp = await fetch(`${API_BASE}/funds/nav?code=${encodeURIComponent(code)}`);
-    if (!resp.ok) throw new Error("Fund not found");
-    return resp.json();
-  });
+export interface FundItem { code: string; name: string; fund_type: string }
+export interface FundRank extends FundItem {
+  nav_date: string;
+  nav: number | null;
+  daily_return: number | null;
+  return_1m: number | null;
+  return_3m: number | null;
+  return_6m: number | null;
+  return_ytd: number | null;
+  return_1y: number | null;
+  fee: string | null;
+}
+export interface FundDetail extends FundItem {
+  manager: string;
+  nav: number;
+  nav_date: string;
+  daily_return: number | null;
+  source: string;
+  nav_history: { date: string; nav: number; daily_return: number | null }[];
+  period_returns: Record<string, number | null>;
+}
+export interface FundHoldings {
+  quarter: string;
+  industry_date: string;
+  stocks: { code: string; market: string; name: string; pct: number }[];
+  industries: { name: string; pct: number }[];
+  source: string;
+  warning: string;
 }
 
-export async function getFundRecommendations() {
-  return cached("frec", 300, async () => {
-    const resp = await fetch(`${API_BASE}/funds/recommend`);
-    if (!resp.ok) return { hot: [], bond: [], index: [], qdii: [], commodity: [] };
-    return resp.json();
-  });
+async function fundData<T>(path: string): Promise<T> {
+  const resp = await fetch(API_BASE + "/funds/" + path);
+  if (!resp.ok) {
+    const error = await resp.json().catch(() => null);
+    throw new Error(typeof error?.detail === "string" ? error.detail : "基金数据暂不可用");
+  }
+  return resp.json();
 }
 
-export async function getFundHoldings(code: string) {
-  return cached(`fh:${code}`, 300, async () => {
-    const resp = await fetch(`${API_BASE}/funds/holdings?code=${encodeURIComponent(code)}`);
-    if (!resp.ok) return { stocks: [], industries: [], quarter: "" };
-    return resp.json();
-  });
+export function searchFunds(keyword: string) {
+  return cached("fs:" + keyword, 300, () => fundData<FundItem[]>("search?keyword=" + encodeURIComponent(keyword)));
+}
+
+export function getFundNav(code: string) {
+  return cached("fn:" + code, 300, () => fundData<FundDetail>("nav?code=" + encodeURIComponent(code)));
+}
+
+export function getFundRecommendations() {
+  return cached("frec", 300, () => fundData<Record<string, FundRank[]>>("recommend"));
+}
+
+export function getFundHoldings(code: string) {
+  return cached("fh:" + code, 300, () => fundData<FundHoldings>("holdings?code=" + encodeURIComponent(code)));
 }
 
 export async function getGlobalIndices() {

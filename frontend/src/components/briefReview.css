@@ -1,0 +1,8 @@
+.brief-review { border-top: 1px solid var(--border-color); padding: 14px 0; }
+.brief-actions { display: flex; align-items: center; gap: 12px; }
+.brief-actions > span { margin-right: auto; }
+.brief-answer { margin: 16px 0 10px; max-width: 58em; }
+.brief-actions span[role="status"] { font-size: 13px; color: var(--text-secondary); line-height: 1.65; }
+@container (max-width: 550px) {
+  .brief-actions { flex-wrap: wrap; gap: 8px; }
+}

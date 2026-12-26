@@ -67,11 +67,13 @@
 .holding-legend strong { margin-left: auto; font-weight: 550; color: var(--text-primary); }
 
 .holding-toolbar { justify-content: space-between; margin: 28px 0 18px; flex-wrap: wrap; }
-.holding-toolbar .ant-segmented { padding: 3px; background: var(--bg-sidebar); border-radius: 11px; }
-.holding-toolbar .ant-segmented-item { border-radius: 8px; padding: 2px 4px; }
+.holding-toolbar .ant-segmented { padding: 4px; background: var(--bg-sidebar); border-radius: 11px; }
+.holding-toolbar .ant-segmented-item { border-radius: 8px; padding: 1px 5px; }
+.holding-toolbar .ant-segmented-item-label { color: var(--text-secondary); }
+.holding-toolbar .ant-segmented-item-selected .ant-segmented-item-label { color: var(--text-primary); font-weight: 600; }
 [data-theme="dark"] .holding-toolbar .ant-segmented-item-selected { background: var(--thread-active-bg); }
 .holding-row {
-  display: grid; grid-template-columns: minmax(0, 1.45fr) 1fr 1fr .95fr 1.07fr 1fr 74px;
+  display: grid; grid-template-columns: minmax(0, 1.45fr) 1fr 1fr .95fr 1.07fr 1fr 100px;
   text-align: right; align-items: center; gap: 10px;
 }
 .holding-head { padding: 8px 0 12px; }
@@ -87,7 +89,7 @@
   color: inherit; font: inherit; cursor: pointer; padding: 12px 0;
 }
 .holding-asset span { min-width: 0; }
-.holding-asset b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.holding-asset b, .holding-asset small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .holding-asset:enabled:hover { color: var(--desk-accent); }
 .holding-asset small .anticon { font-size: 10px; margin-left: 6px; }
 .holding-asset i {
@@ -122,11 +124,10 @@
 .holding-form-grid .ant-input-number-input-wrap { width: 100%; }
 .holding-form-grid .ant-input-affix-wrapper { padding-right: 4px; }
 .holding-hint { font-size: 13px; margin: 10px 0 0; color: var(--text-secondary); line-height: 1.65; }
-.holding-form-grid .holding-hint { align-self: end; }
 .holding-editor .ant-alert, .holding-editor .ant-checkbox-wrapper { margin-top: 12px; }
 
 @container (max-width: 920px) {
-  .holding-row { grid-template-columns: minmax(0, 1.6fr) 1fr 1fr 1fr 1fr 66px; }
+  .holding-row { grid-template-columns: minmax(0, 1.6fr) 1fr 1fr 1fr 1fr 100px; }
   .holding-row > :nth-child(4) { display: none; }
   .holding-allocation { padding-right: 0; }
   .holding-legend { min-width: 138px; }
@@ -138,7 +139,7 @@
   .holding-ring { width: 110px; }
   .holding-legend { flex: 1; max-width: 220px; }
   .holding-actions { gap: 6px; }
-  .holding-row { grid-template-columns: minmax(0, 1.4fr) 1fr 1fr 70px; }
+  .holding-row { grid-template-columns: minmax(0, 1.4fr) 1fr 1fr 100px; }
   .holding-row > :is(:nth-child(3), :nth-child(6)) { display: none; }
   .holding-line { font-size: 14px; }
   .holding-asset i { display: none; }
@@ -161,6 +162,5 @@
   .holding-review, .holding-form-grid { grid-template-columns: 1fr; gap: 8px; }
   .holding-review img { max-height: 72px; }
   .holding-review > div:first-child { display: flex; gap: 14px; }
-  .holding-form-grid .holding-hint { margin: 0; }
   .holding-fields { max-height: 45vh; }
 }

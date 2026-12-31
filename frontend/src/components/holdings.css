@@ -1,4 +1,4 @@
-.holdings-page { flex: 1; min-height: 0; overflow: auto; }
+.holdings-page { flex: 1; min-height: 0; overflow: auto; scrollbar-width: thin; }
 .holding-panel {
   color: var(--text-primary); font-variant-numeric: tabular-nums;
   box-sizing: border-box; margin: 0 auto; padding: 0 clamp(18px, 3vw, 54px) 32px;
@@ -10,6 +10,7 @@
 .holding-panel .fund { --holding-color: var(--holding-violet); }
 [data-theme="dark"] .holding-panel { --holding-blue: #5aabff; --holding-mint: #45d7be; --holding-violet: #aa96ff; }
 .holding-panel .ant-btn:not(.ant-btn-circle) { border-radius: 10px; min-height: 36px; box-shadow: none; }
+.holding-panel .holding-actions .ant-btn:not(.ant-btn-circle) { border-radius: 18px; }
 .holding-panel .ant-btn-text { color: var(--text-muted); }
 .holding-panel .ant-btn-text:hover { color: var(--desk-accent); }
 .holding-skeleton { padding: 40px; }
@@ -41,32 +42,37 @@
 .holding-art-face i:last-child { height: 54px; }
 .holding-summary {
   display: flex; align-items: center; justify-content: space-between; gap: 24px;
-  padding: clamp(26px, 4cqw, 56px) 0; border-bottom: 1px solid var(--border-color);
+  padding: clamp(24px, 3cqw, 42px) 0; border-bottom: 1px solid var(--border-color);
 }
 .holding-caption, .holding-actions, .holding-toolbar, .holding-allocation, .holding-legend > div, .holding-tools {
   display: flex; align-items: center; gap: 10px;
 }
 .holding-caption { font-weight: 500; font-size: 15px; gap: 4px; color: var(--text-secondary); }
-.holding-total { display: block; font-size: clamp(34px, 4.3cqw, 58px); font-weight: 650; letter-spacing: -.045em; line-height: 1.24; margin: 4px 0 26px; }
-.holding-balance dl { display: flex; gap: clamp(24px, 4cqw, 76px); margin: 0; flex-wrap: wrap; }
+.holding-total { display: block; font-size: clamp(36px, 4.6cqw, 58px); font-weight: 650; letter-spacing: -.04em; line-height: 1.2; margin: 5px 0 22px; }
+.holding-total small { font-size: .65em; font-weight: 550; letter-spacing: -.03em; }
+.holding-balance { min-width: 0; }
+.holding-balance dl { display: flex; gap: 12px clamp(22px, 4cqw, 72px); margin: 0; flex-wrap: wrap; }
 .holding-balance dt, .holding-head { color: var(--text-muted); font-size: 13px; }
 .holding-balance dt .anticon { cursor: help; }
 .holding-balance dd { margin: 4px 0 0; font-size: clamp(17px, 1.8cqw, 23px); font-weight: 600; letter-spacing: -.02em; }
+.holding-balance dd.holding-pending { font-size: 15px; line-height: 1.8; font-weight: 500; }
+.holding-pending { color: var(--text-muted); }
 .holding-gain { color: #c92936; }
 .holding-loss { color: #087e58; }
 [data-theme="dark"] .holding-gain { color: #ff737a; }
 [data-theme="dark"] .holding-loss { color: #49d8a0; }
-.holding-allocation { flex: none; gap: clamp(16px, 2.6cqw, 42px); padding-right: 3cqw; }
-.holding-ring { width: clamp(126px, 15cqw, 188px); position: relative; }
+.holding-allocation { flex: none; gap: clamp(16px, 2.6cqw, 42px); padding-right: 2cqw; }
+.holding-ring { width: clamp(116px, 14cqw, 176px); position: relative; }
 .holding-ring svg { display: block; width: 100%; }
 .holding-ring span { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; font-size: 12px; color: var(--text-muted); }
 .holding-ring strong { font-size: 26px; line-height: 1.3; color: var(--text-primary); }
-.holding-legend { min-width: 162px; font-size: 14px; }
-.holding-legend > div { color: var(--text-secondary); margin-top: 10px; }
+.holding-legend { min-width: 198px; font-size: 14px; }
+.holding-legend > div { color: var(--text-secondary); margin-top: 10px; gap: 8px; }
+.holding-legend small { font-size: 12px; color: var(--text-muted); }
 .holding-legend i { background: var(--holding-color); width: 9px; height: 9px; border-radius: 50%; }
 .holding-legend strong { margin-left: auto; font-weight: 550; color: var(--text-primary); }
 
-.holding-toolbar { justify-content: space-between; margin: 28px 0 18px; flex-wrap: wrap; }
+.holding-toolbar { justify-content: space-between; margin: 24px 0 16px; flex-wrap: wrap; }
 .holding-toolbar .ant-segmented { padding: 4px; background: var(--bg-sidebar); border-radius: 11px; }
 .holding-toolbar .ant-segmented-item { border-radius: 8px; padding: 1px 5px; }
 .holding-toolbar .ant-segmented-item-label { color: var(--text-secondary); }
@@ -78,12 +84,16 @@
 }
 .holding-head { padding: 8px 0 12px; }
 .holding-head > :first-child { text-align: left; }
-.holding-line { border-top: 1px solid var(--border-color); min-height: 79px; font-size: 15px; }
+.holding-head > :last-child { text-align: center; }
+.holding-line { border-top: 1px solid var(--border-color); min-height: 76px; font-size: 15px; }
 .holding-line:hover { background: color-mix(in srgb, var(--thread-hover-bg) 55%, transparent); }
 .holding-line b { font-weight: 550; }
 .holding-line > span { min-width: 0; overflow-wrap: anywhere; }
-.holding-line small { display: block; color: var(--text-muted); font-size: 12px; line-height: 1.7; }
+.holding-line small { display: block; color: var(--text-muted); font-size: 13px; line-height: 1.6; margin-top: 2px; }
 .holding-line :is(.holding-gain, .holding-loss) small { color: inherit; }
+.holding-line .holding-weight { display: flex; justify-content: flex-end; align-items: center; gap: 8px; }
+.holding-weight > i { width: min(46px, 34%); border-radius: 4px; background: var(--border-color); }
+.holding-weight i i { display: block; height: 4px; border-radius: inherit; background: var(--holding-color); }
 .holding-asset {
   display: flex; gap: 12px; align-items: center; text-align: left; border: 0; background: none;
   color: inherit; font: inherit; cursor: pointer; padding: 12px 0;
@@ -127,34 +137,48 @@
 .holding-editor .ant-alert, .holding-editor .ant-checkbox-wrapper { margin-top: 12px; }
 
 @container (max-width: 920px) {
-  .holding-row { grid-template-columns: minmax(0, 1.6fr) 1fr 1fr 1fr 1fr 100px; }
-  .holding-row > :nth-child(4) { display: none; }
   .holding-allocation { padding-right: 0; }
-  .holding-legend { min-width: 138px; }
+  .holding-legend { min-width: 166px; }
+  .holding-head { display: none; }
+  .holding-line {
+    grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 14px 8px;
+    text-align: left; align-items: start; padding: 16px 0;
+  }
+  .holding-asset { grid-column: 1 / 4; padding: 0; }
+  .holding-tools { grid-row: 1; grid-column: 4 / -1; align-self: center; }
+  .holding-line > span::before {
+    display: block; content: attr(data-label); color: var(--text-muted); font-size: 12px; margin-bottom: 3px;
+  }
+  .holding-line .holding-weight { justify-content: flex-start; }
 }
 @container (max-width: 740px) {
+  .holding-balance dl { gap: 12px 18px; }
+  .holding-ring { width: 102px; }
+  .holding-legend > div { gap: 6px; }
+  .holding-actions { gap: 6px; }
+  .holding-line { font-size: 14px; }
+}
+@container (max-width: 640px) {
   .holding-summary { display: block; }
   .holding-balance dl { justify-content: space-between; gap: 12px; }
   .holding-allocation { margin-top: 24px; justify-content: center; gap: 8cqw; }
-  .holding-ring { width: 110px; }
   .holding-legend { flex: 1; max-width: 220px; }
-  .holding-actions { gap: 6px; }
-  .holding-row { grid-template-columns: minmax(0, 1.4fr) 1fr 1fr 100px; }
-  .holding-row > :is(:nth-child(3), :nth-child(6)) { display: none; }
-  .holding-line { font-size: 14px; }
-  .holding-asset i { display: none; }
+  .holding-line { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .holding-asset { grid-column: 1 / 5; }
+  .holding-tools { grid-column: 5 / -1; }
+  .holding-line > span { grid-column: span 2; }
+  .holding-line > :is(:nth-child(3), :nth-child(4)) { grid-row: 3; grid-column: span 3; }
 }
 @container (max-width: 470px) {
   .holding-toolbar .ant-segmented-item { padding: 0; font-size: 12px; }
   .holding-empty p { max-width: 280px; font-size: 14px; }
   .holding-empty h2 { font-size: 21px; }
   .holding-actions { flex-wrap: wrap; justify-content: center; }
-  .holding-row { grid-template-columns: minmax(0, 1fr) auto auto; gap: 6px; }
-  .holding-row > :nth-child(2) { display: none; }
+  .holding-asset { grid-column: 1 / 4; }
+  .holding-tools { grid-column: 4 / -1; gap: 0; }
   .holding-ring { width: 84px; }
   .holding-legend { min-width: 100px; font-size: 12px; }
   .holding-total { font-size: 28px; overflow-wrap: anywhere; }
-  .holding-tools { gap: 0; }
   .holding-toolbar { gap: 12px; }
 }
 @media (max-width: 650px) {

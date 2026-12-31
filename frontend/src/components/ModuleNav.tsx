@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { NavLink, useNavigate } from "react-router-dom";
 import { CommentOutlined, HistoryOutlined, EyeOutlined, LineChartOutlined,
-  StarOutlined, PieChartOutlined, WalletOutlined, ReadOutlined, FormOutlined } from "@ant-design/icons";
+  StarOutlined, PieChartOutlined, WalletOutlined, ReadOutlined, FormOutlined, SearchOutlined } from "@ant-design/icons";
 import { useChat } from "../api/ChatContext";
 
 const items = [
@@ -18,10 +18,11 @@ interface Props {
   unread: boolean;
   onHistory: () => void;
   onLive: () => void;
+  onSearch: () => void;
   children: ReactNode;
 }
 
-export default function ModuleNav({ panel, onHistory, onLive, unread, children }: Props) {
+export default function ModuleNav({ panel, onHistory, onLive, onSearch, unread, children }: Props) {
   const { threads, newThread, loadThread, setInput, loading } = useChat();
   const navigate = useNavigate();
   const recent = threads.reduce<typeof threads[number] | null>((last, item) =>
@@ -38,6 +39,10 @@ export default function ModuleNav({ panel, onHistory, onLive, unread, children }
         <button type="button" title="新建对话" aria-label="新建对话" disabled={loading}
           onClick={() => { newThread(); setInput(""); navigate("/home"); }}><FormOutlined /></button>
       </div>
+      <button type="button" className="rail-search" title="搜索股票" aria-label="搜索股票" aria-haspopup="dialog"
+        aria-keyshortcuts="Control+k Meta+k" onClick={onSearch}>
+        <SearchOutlined /><span>搜索股票</span><kbd>{navigator.platform.includes("Mac") ? "⌘ K" : "Ctrl K"}</kbd>
+      </button>
       <nav aria-label="主要功能">
         {items.map(item => <NavLink key={item.path} className="rail-link" title={item.label} to={item.path}>
           {item.icon}{item.label}

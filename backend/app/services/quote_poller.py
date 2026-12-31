@@ -40,6 +40,7 @@ class QuotePoller:
         self._codes: Counter[str] = Counter()
         self._cache: Dict[str, dict] = {}
         self._in_flight = False
+        self._wake = asyncio.Event()
 
     # -- lifecycle ------------------------------------------------------
     def start(self) -> None:
@@ -70,6 +71,8 @@ class QuotePoller:
         self._recompute_interval()
 
     def register_codes(self, codes: List[str]) -> None:
+        if any(c not in self._codes for c in codes):
+            self._wake.set()
         self._codes.update(codes)
 
     def unregister_codes(self, codes: List[str]) -> None:
@@ -99,11 +102,16 @@ class QuotePoller:
     # -- internals -------------------------------------------------------
     async def _poll_loop(self) -> None:
         while True:
+            self._wake.clear()
             try:
                 await self._poll_once()
             except Exception:
-                pass  # never let the loop die
-            await asyncio.sleep(self._interval)
+                self._cache = {}
+                self._publish({})
+            try:
+                await asyncio.wait_for(self._wake.wait(), timeout=self._interval)
+            except asyncio.TimeoutError:
+                pass
 
     async def _poll_once(self) -> None:
         if self._in_flight:
@@ -111,13 +119,14 @@ class QuotePoller:
         self._in_flight = True
         try:
             codes: Set[str] = set(self._codes)
-            codes.update(self._load_watchlist_codes())
+            codes.update(await asyncio.to_thread(self._load_watchlist_codes))
             if not codes:
+                self._cache = {}
                 return
             quotes = await asyncio.to_thread(get_batch_quotes, list(codes))
             self._cache = quotes
-            if quotes:
-                self._publish(self.snapshot())
+            # Keep original subscription keys until the SSE route selects its own full snapshot.
+            self._publish(quotes)
         finally:
             self._in_flight = False
 

@@ -5,7 +5,7 @@ import {
   sendChatMessageStream, getChatThreads, getChatThreadMessages,
   updateChatThread, deleteChatThread,
 } from "./client";
-import type { ChatStreamStockData } from "./client";
+import type { ChatStreamStockData, Verification } from "./client";
 
 interface ChatMsg {
   id: number;
@@ -15,8 +15,7 @@ interface ChatMsg {
   stock_code: string;
   stock_name: string;
   stock_data?: ChatStreamStockData | null;
-  /** L3 self-correction outcome: {checked, verdict, issues, revised}. */
-  verification?: any;
+  verification?: Verification;
   created_at: string;
 }
 
@@ -50,9 +49,9 @@ interface ChatContextType {
   searchRefresh: number;
   setSearchRefresh: (v: number | ((n: number) => number)) => void;
   loadThreads: () => Promise<void>;
+  threadLoad: { id: string; error?: string } | null;
   loadThread: (tid: string) => Promise<void>;
   newThread: () => void;
-  handleContextMenu: (e: React.MouseEvent, tid: string) => void;
   handlePin: () => Promise<void>;
   handleRename: () => void;
   confirmRename: () => Promise<void>;
@@ -77,6 +76,8 @@ export function ChatProvider({ children }: { children: ReactNode }) {
   const [searchRefresh, setSearchRefresh] = useState(0);
   const [streamStatus, setStreamStatus] = useState("");
   const abortRef = useRef<AbortController | null>(null);
+  const historyRequest = useRef(0);
+  const [threadLoad, setThreadLoad] = useState<ChatContextType["threadLoad"]>(null);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
 
   const { user } = useAuth();
@@ -99,12 +100,28 @@ export function ChatProvider({ children }: { children: ReactNode }) {
   };
 
   const loadThread = async (tid: string) => {
-    setThreadId(tid);
+    const request = ++historyRequest.current;
+    setThreadLoad({ id: tid });
+    setThreadId("");
     setMessages([]);
-    try { const msgs = await getChatThreadMessages(tid); setMessages(msgs); } catch { /* silent */ }
+    try {
+      const msgs = await getChatThreadMessages(tid);
+      if (request !== historyRequest.current) return;
+      setThreadId(tid);
+      setMessages(msgs);
+      setThreadLoad(null);
+    } catch (error) {
+      if (request !== historyRequest.current) return;
+      setThreadLoad({
+        id: tid,
+        error: error instanceof Error && error.name === "Error" ? error.message : "对话加载失败，请检查连接后重试。",
+      });
+    }
   };
 
   const newThread = () => {
+    historyRequest.current++;
+    setThreadLoad(null);
     setThreadId("");
     setMessages([]);
   };
@@ -112,11 +129,6 @@ export function ChatProvider({ children }: { children: ReactNode }) {
   // Advice used to be appended here as fake assistant messages ("⚠ 实时更新").
   // It now lives on the live signal board (LiveMarketPanel, via useSignalStream), so the
   // conversation only ever contains things the user actually asked for.
-
-  const handleContextMenu = (e: React.MouseEvent, tid: string) => {
-    e.preventDefault();
-    setContextMenu({ visible: true, x: e.clientX, y: e.clientY, threadId: tid });
-  };
 
   const handlePin = async () => {
     const t = threads.find((th) => th.id === contextMenu.threadId);
@@ -154,6 +166,11 @@ export function ChatProvider({ children }: { children: ReactNode }) {
   const handleSend = async (value?: string) => {
     const text = (value || input).trim();
     if (!text || loading) return;
+    if (threadLoad) {
+      msg.info("请先加载原对话或新建对话。");
+      return;
+    }
+    const request = ++historyRequest.current;
     setInput("");
     setLoading(true);
     const tempId = Date.now();
@@ -174,9 +191,17 @@ export function ChatProvider({ children }: { children: ReactNode }) {
     try {
       await sendChatMessageStream(text, threadId, {
         onMeta: (meta) => {
-          if (meta.thread_id && !threadId) { setThreadId(meta.thread_id); loadThreads(); }
+          if (meta.thread_id && !threadId) {
+            if (request === historyRequest.current) setThreadId(meta.thread_id);
+            loadThreads();
+          }
         },
         onStatus: setStreamStatus,
+        onResearchStep: (step) => {
+          setMessages(prev => prev.map(m => m.id === assistantId
+            ? { ...m, stock_data: { ...m.stock_data, research_steps: [...(m.stock_data?.research_steps ?? []), step] } }
+            : m));
+        },
         onDelta: (content) => {
           setStreamStatus("正在生成…");
           setMessages((prev) => prev.map((m) =>
@@ -218,8 +243,8 @@ export function ChatProvider({ children }: { children: ReactNode }) {
       messages, input, setInput, loading, threadId, setThreadId, threads,
       contextMenu, setContextMenu, renameModal, setRenameModal,
       searchRefresh, setSearchRefresh,
-      loadThreads, loadThread, newThread,
-      handleContextMenu, handlePin, handleRename, confirmRename, handleDelete,
+      loadThreads, threadLoad, loadThread, newThread,
+      handlePin, handleRename, confirmRename, handleDelete,
       handleSend, streamStatus, stopGeneration, contextMenuRef,
     }}>
       {children}

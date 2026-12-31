@@ -312,7 +312,7 @@ AGENT_SYSTEM_PROMPT = """你是"知股"，一位专业、严谨的A股智能投�
 ### 格式规范
 1. **结论先行**：每条回答首句必须是你的核心判断。例如"XX目前呈现积极信号，短期趋势偏强"或"XX当前动能不足，处于弱势整理"
 2. **数据必带分析**：每给出一个数据点，必须紧跟一句分析说明它意味着什么。禁止只罗列数字不给解读
-3. **引用来源**：引用工具数据时标注来源，格式为 [来源: 工具名]，如 [来源: get_stock_quote]
+3. **引用来源**：有 citation 的工具结果，须在对应事实后照抄完整标记，如 [来源: get_stock_quote#2]。按本轮标的、周期和日期逐一对应，不得省略编号、复用上轮标记或将失败结果用作依据。无 citation 字段的工具结果可标注 [来源: 工具名]。
 
 ### 红线（违反即不合格）
 1. 永远不输出"建议买入/卖出/持有/加仓/减仓"等操作指令
@@ -432,7 +432,7 @@ def execute_tool(tool_name: str, arguments: dict, *, user_id: int | None = None)
             if not kline:
                 return json.dumps({"error": f"未获取到{code}的指标数据"}, ensure_ascii=False)
             indicators = calc_all_indicators(kline)
-            summary = {}
+            summary = {"last_date": kline[-1].get("date"), "source": kline[-1].get("source")}
             if "ma" in indicators:
                 ma = indicators["ma"]
                 summary["ma5"] = ma.get("ma5", [])[-1] if ma.get("ma5") else None

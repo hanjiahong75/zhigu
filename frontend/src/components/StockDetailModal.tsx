@@ -1,12 +1,12 @@
 import { useState, useEffect, useRef } from "react";
 import { Modal, Descriptions, Tag, Typography, Button, App, Skeleton, Row, Col, Statistic } from "antd";
 import { PlusOutlined, CheckOutlined, ArrowUpOutlined, ArrowDownOutlined, RobotOutlined } from "@ant-design/icons";
-import { getStockQuote, getKlineData, getIndicators, addToWatchlist, getWatchlist, removeFromWatchlist } from "../api/client";
+import { getStockQuote, getKlineData, getIndicators, addToWatchlist, getWatchlist, removeFromWatchlist, subscribeWatchlist } from "../api/client";
 import { useTheme } from "../api/ThemeContext";
 import { useQuoteStream } from "../api/useQuoteStream";
 import KlineChart from "./KlineChart";
 import StockResearch from "./StockResearch";
-import type { StockQuote, KlineItem } from "../types";
+import type { StockQuote, KlineItem, WatchlistItem } from "../types";
 
 const { Text, Title } = Typography;
 
@@ -22,8 +22,8 @@ interface Props {
 
 export default function StockDetailModal({ inline, open, stockCode, stockName, market, onClose, onAskAI }: Props) {
   const [snapshot, setQuote] = useState<StockQuote | null>(null);
-  const live = useQuoteStream([{ code: stockCode, market }], 10,
-    open && (market === "sh" || market === "sz" || stockCode.startsWith("100.")));
+  const { quotes: live, notice } = useQuoteStream([{ code: stockCode, market }], 10,
+    open && (["sh", "sz", "hk", "us"].includes(market) || stockCode.startsWith("100.")));
   const update = live[market + ":" + stockCode];
   const quote = update && (!snapshot?.as_of || (update.as_of && update.as_of >= snapshot.as_of)) ? update : snapshot;
   const [kline, setKline] = useState<KlineItem[]>([]);
@@ -47,12 +47,23 @@ export default function StockDetailModal({ inline, open, stockCode, stockName, m
 
   useEffect(() => {
     if (!open || !stockCode) return;
+    let controller: AbortController;
+    const refresh = () => {
+      controller?.abort();
+      controller = new AbortController();
+      getWatchlist(controller.signal).then((items: WatchlistItem[]) => {
+        setInWatchlist(items.some(i => i.code === stockCode && i.market === market));
+      }).catch(() => {});
+    };
+    refresh();
+    const unsubscribe = subscribeWatchlist(refresh);
+    return () => { controller.abort(); unsubscribe(); };
+  }, [open, stockCode, market]);
+
+  useEffect(() => {
+    if (!open || !stockCode) return;
     const current = ++generation.current;
     setFetchDays(500);
-    getWatchlist().then((items: any[]) => {
-      if (current !== generation.current) return;
-      setInWatchlist(items.some(i => i.code === stockCode && i.market === market));
-    }).catch(() => {});
     setLoading(true);
     setError(null);
     Promise.all([
@@ -70,15 +81,25 @@ export default function StockDetailModal({ inline, open, stockCode, stockName, m
     return () => { generation.current++; };
   }, [open, stockCode, market, klt]);
 
+  const changePeriod = (next: string) => {
+    if (next === klt) return;
+    // 同一次渲染清空旧周期，避免新图继承旧数据的缩放范围。
+    setKline([]);
+    setIndicators(null);
+    setLoading(true);
+    setKlt(next);
+  };
+
   const handleLoadMore = async () => {
-    if (loadingMore.current) return;
+    if (loadingMore.current || kline.length < fetchDays) return;
     const current = generation.current;
     loadingMore.current = true;
     const newDays = fetchDays + 300;
-    setFetchDays(newDays);
     try {
       const chart = await loadChart(newDays);
-      if (current !== generation.current || chart.kline.length <= kline.length) return;
+      if (current !== generation.current) return;
+      setFetchDays(newDays);
+      if (chart.kline.length <= kline.length) return;
       setKline(chart.kline);
       setIndicators(chart.indicators);
     } catch { /* ignore */ }
@@ -105,8 +126,8 @@ export default function StockDetailModal({ inline, open, stockCode, stockName, m
 
   if (inline) {
     return <StockResearch code={stockCode} name={stockName} market={market} quote={quote}
-      indicators={indicators} kline={kline} period={klt} busy={loading} error={error}
-      onBack={onClose} onPeriod={setKlt} onMore={handleLoadMore}
+      indicators={indicators} kline={kline} period={klt} busy={loading} error={error} quoteNotice={notice}
+      onBack={onClose} onPeriod={changePeriod} onMore={handleLoadMore}
       saved={inWatchlist} onSave={handleToggleWatchlist} />;
   }
 
@@ -179,7 +200,7 @@ export default function StockDetailModal({ inline, open, stockCode, stockName, m
                 prevClose={quote.pre_close}
                 indicators={indicators}
                 klt={klt}
-                onPeriodChange={setKlt}
+                onPeriodChange={changePeriod}
                 onLoadMore={handleLoadMore}
               />
             </div>

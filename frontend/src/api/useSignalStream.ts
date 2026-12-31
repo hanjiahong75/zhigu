@@ -51,6 +51,7 @@ export function useSignalStream(codes: string[], interval = 15, enabled = true, 
       wanted.has(key) && value.thread_id === threadId)));
     setSignals(prev => Object.fromEntries(Object.entries(prev).filter(([key]) => wanted.has(key))));
     if (!enabled || !codesKey) {
+      setSignals({});
       setStatus("idle");
       return;
     }
@@ -108,6 +109,7 @@ export function useSignalStream(codes: string[], interval = 15, enabled = true, 
         // 网络错误和流提前结束使用相同的重连策略。
       }
       if (signal.aborted) return;
+      setSignals({});
       setStatus("retrying");
       timer = window.setTimeout(connect, retry);
       retry = Math.min(30000, retry * 2);

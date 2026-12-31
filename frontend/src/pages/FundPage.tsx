@@ -11,8 +11,8 @@ import BriefReview from "../components/BriefReview";
 import "./funds.css";
 
 const categories = { hot: "综合", index: "指数", bond: "债券", qdii: "QDII", commodity: "黄金石油" };
-const columns = { nav: "单位净值", daily_return: "日增长", return_1m: "近1月", return_3m: "近3月",
-  return_6m: "近6月", return_ytd: "今年来", return_1y: "近1年", fee: "申购费率" };
+const columns = { nav: "单位净值", return_1y: "近1年", daily_return: "日增长", return_1m: "近1月",
+  return_3m: "近3月", return_6m: "近6月", return_ytd: "今年来", fee: "申购费率" };
 type Column = keyof typeof columns;
 const keys = Object.keys(columns) as Column[];
 const percent = (v?: number | null) => v == null ? "—" : (v > 0 ? "+" : "") + v.toFixed(2) + "%";
@@ -42,10 +42,11 @@ function Lookup({ compare, choose }: { compare?: boolean; choose: (code: string)
   if (valid(value.trim()) && !results.some(r => r.code === value.trim())) {
     options.unshift({ value: value.trim(), label: "按代码查看 " + value.trim() });
   }
-  return <AutoComplete className="fund-lookup" value={value} onChange={setValue} allowClear
-    options={options} notFoundContent={value.trim() ? hint : null} popupMatchSelectWidth={380}
+  const label = compare ? "搜索基金加入对比" : "搜索基金名称、代码或拼音";
+  return <AutoComplete className="fund-lookup" aria-label={label} value={value} onChange={setValue} allowClear
+    options={options} notFoundContent={value.trim() ? hint : null} popupMatchSelectWidth={Math.min(380, window.innerWidth - 32)}
     defaultActiveFirstOption onSelect={code => { setValue(""); choose(code); }}>
-    <Input prefix={<SearchOutlined />} maxLength={80} placeholder={compare ? "搜索基金加入对比" : "搜索基金名称、代码或拼音"} />
+    <Input prefix={<SearchOutlined />} maxLength={80} placeholder={label} />
   </AutoComplete>;
 }
 
@@ -83,11 +84,13 @@ function Leaderboard({ interests }: { interests: NewsInterest[] }) {
       {interests.map(f => <Link key={f.code} to={fundUrl(f.code)}>{f.name}<small>{f.holding ? "持仓" : "自选"}</small></Link>)}
     </div>}
     <div className="fund-title">
-      <div><h2>近一年涨幅榜</h2><small>天天基金 · 按近一年涨幅选取前 12 只，点击列名可重排</small></div>
-      <span>最多选择 3 只对比</span>
+      <div><h2>基金榜单</h2><small>天天基金 · 按近一年涨幅选取前 12 只</small></div>
+      {!!items.length && <span aria-live="polite">按{columns[sort]}{desc ? "降序" : "升序"}排列
+        <span className="fund-scroll-hint"> · 左右滚动查看全部指标</span> · 最多对比 3 只</span>}
     </div>
-    {chosen.length > 0 && <div className="fund-tray">
-      {chosen.map(f => <button key={f.code} onClick={() => toggle(f)} title={f.name}><span>{f.name}</span><CloseOutlined /></button>)}
+    {chosen.length > 0 && <div className="fund-tray fund-selection">
+      {chosen.map(f => <button key={f.code} onClick={() => toggle(f)} title={f.name} aria-label={"移出对比" + f.name}>
+        <span>{f.name}</span><CloseOutlined /></button>)}
       <Button type="primary" disabled={chosen.length < 2}
         onClick={() => navigate(fundUrl(chosen[0].code) + "&compare=" + chosen.slice(1).map(f => f.code).join(","))}>
         开始对比（{chosen.length}）
@@ -95,15 +98,16 @@ function Leaderboard({ interests }: { interests: NewsInterest[] }) {
     </div>}
     {failed ? <Result status="warning" title="榜单暂不可用，仍可搜索基金" extra={<Button onClick={() => setRetry(n => n + 1)}>重试</Button>} />
       : !data ? <Skeleton active paragraph={{ rows: 10 }} /> : !items.length ? <Empty description="当前类别暂无数据" />
-      : <div className="fund-table-wrap"><table className="fund-table">
+      : <div className="fund-table-wrap" role="region" aria-label="基金榜单，可横向滚动查看指标" tabIndex={0}>
+        <table className="fund-table">
         <thead><tr><th>基金名称</th>{keys.map(key => <th key={key} className={key} aria-sort={sort === key ? (desc ? "descending" : "ascending") : "none"}>
           <button onClick={() => { setDesc(sort !== key || !desc); setSort(key); }}>{columns[key]}
             {sort === key && (desc ? <ArrowDownOutlined /> : <ArrowUpOutlined />)}</button></th>)}<th>对比</th></tr></thead>
         <tbody>{items.map(f => {
           const active = chosen.some(c => c.code === f.code);
-          return <tr key={f.code}>
+          return <tr key={f.code} data-chosen={active}>
             <td><Link to={fundUrl(f.code)} title={f.name}><strong>{f.name}</strong><small>{f.code} · {f.fund_type || "开放式基金"}</small></Link></td>
-            {keys.map(key => <td key={key} className={key + " " + (key !== "fee" && key !== "nav" ? color(f[key]) : "")}>
+            {keys.map(key => <td key={key} data-sorted={key === sort} className={key !== "fee" && key !== "nav" ? color(f[key]) : ""}>
               {key === "nav" ? <>{f.nav?.toFixed(4) ?? "—"}<small>{f.nav_date}</small></> : key === "fee" ? f.fee || "—" : percent(f[key])}
             </td>)}
             <td><Button shape="circle" size="small" type={active ? "primary" : "default"} aria-pressed={active}
@@ -182,6 +186,7 @@ function Study({ code, watched, saved }: {
   }, [code, comparison, retry]);
 
   function updateComparison(others: string[]) {
+    setLoading(true);
     const next = new URLSearchParams(params);
     if (others.length) next.set("compare", others.join(","));
     else next.delete("compare");
@@ -247,20 +252,23 @@ export default function FundPage() {
   const code = params.get("code") || "";
   const [interests, setInterests] = useState<NewsInterest[]>();
   const [failed, setFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
   useEffect(() => {
     let active = true;
+    setFailed(false);
     getNewsInterests().then(data => {
       if (active) setInterests(data.filter(s => s.market === "fund" && valid(s.code)));
     }).catch(() => { if (active) setFailed(true); });
     return () => { active = false; };
-  }, []);
+  }, [retry]);
   function saved(f: FundDetail, watched: boolean) {
     setInterests((prev = []) => [...prev.filter(s => s.code !== f.code),
       { market: "fund", name: f.name, code: f.code, holding: prev.some(s => s.code === f.code && s.holding),
         watchlist: watched, targeted: false }].filter(s => s.watchlist || s.holding));
   }
   return <div className="fund-page"><div className="fund-body">
-    {failed && <p className="fund-note" role="alert">暂时无法读取自选和持仓，仍可查阅公开基金资料。</p>}
+    {failed && <p className="fund-note" role="alert">暂时无法读取自选和持仓，仍可查阅公开基金资料。
+      <Button type="link" onClick={() => setRetry(n => n + 1)}>重试</Button></p>}
     {valid(code) ? <Study code={code} watched={interests?.some(f => f.code === code && f.watchlist)}
       saved={saved} /> : <Leaderboard interests={interests || []} />}
   </div></div>;

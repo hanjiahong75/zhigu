@@ -79,6 +79,11 @@ class DecideActionTests(unittest.TestCase):
 
 
 class TradingHoursTests(unittest.TestCase):
+    def test_sessions_are_in_beijing_even_on_a_utc_server(self):
+        utc = dt.timezone.utc
+        self.assertTrue(signal_monitor.is_trading_hours(dt.datetime(2026, 9, 28, 1, 30, tzinfo=utc)))
+        self.assertFalse(signal_monitor.is_trading_hours(dt.datetime(2026, 9, 28, 10, 0, tzinfo=utc)))
+
     def test_weekend_is_closed(self):
         self.assertFalse(signal_monitor.is_trading_hours(dt.datetime(2026, 9, 26, 10, 30)))
 
@@ -206,6 +211,16 @@ class SelfCheckGateTests(unittest.TestCase):
             req.post.return_value = fake
             r = chat_service._self_check("长" * 200, "tool data")
         self.assertFalse(r["checked"])
+
+    def test_invalid_or_contradictory_verdict_is_not_a_pass(self):
+        for payload in ({}, {"verdict": "unknown"}, {"verdict": "pass", "issues": "异常"},
+                        {"verdict": "pass", "issues": [{"problem": "no_source"}]}):
+            with self.subTest(payload=payload), mock.patch.object(chat_service, "requests") as req:
+                req.post.return_value.json.return_value = {
+                    "choices": [{"message": {"content": json.dumps(payload)}}]}
+                result = chat_service._self_check("长" * 200, "tool data")
+                self.assertFalse(result["checked"])
+                self.assertNotIn("verdict", result)
 
     def test_pass_verdict_is_honoured(self):
         fake = mock.Mock()

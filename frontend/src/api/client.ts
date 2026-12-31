@@ -32,7 +32,7 @@ function notifyWatchlistChanged() {
 
 export const PERIODS: Record<string, string> = {
   "1": "1分", "5": "5分", "15": "15分", "30": "30分", "60": "60分", "120": "120分",
-  "101": "日K", "102": "周K", "103": "月K", "104": "季K", "105": "年K",
+  "101": "日K", "102": "周K", "103": "月K", "104": "季K", "106": "年K",
 };
 
 export async function searchStocks(keyword: string) {
@@ -140,8 +140,8 @@ export async function getAnalysis(code: string, market = "sz", userMessage = "")
   return resp.json();
 }
 
-export async function getWatchlist() {
-  const resp = await apiAuth("/watchlist");
+export async function getWatchlist(signal?: AbortSignal) {
+  const resp = await apiAuth("/watchlist", { signal });
   if (!resp.ok) throw new Error("加载自选失败");
   return resp.json();
 }
@@ -155,8 +155,10 @@ export async function getWatchlistQuotes(items: { code: string; market: string }
   return cached(`wq:${codes.join(",")}`, 5, async () => {
     const params = codes.map(c => `codes=${encodeURIComponent(c)}`).join("&");
     const resp = await fetch(`${API_BASE}/watchlist/quotes?${params}`);
-    if (!resp.ok) return [];
-    return resp.json();
+    if (!resp.ok) throw new Error("自选行情加载失败");
+    const quotes = await resp.json();
+    if (!Array.isArray(quotes) || (codes.length && !quotes.length)) throw new Error("暂无自选行情");
+    return quotes;
   });
 }
 
@@ -211,10 +213,18 @@ export interface ReportPeriod {
   source?: string;
   latest_close?: number;
   recent_5?: { date: string; close: number }[];
-  data_quality?: { checked: boolean; verdict: string; reason?: string };
+  data_quality?: {
+    checked: boolean;
+    verdict: string;
+    reason?: string;
+    sources?: { name: string; last_date: string; close: number }[];
+    max_deviation_pct?: number;
+    tolerance_pct?: number;
+  };
 }
 
 export interface ReportEvidence {
+  mode?: "data_only";
   day: ReportPeriod;
   week: ReportPeriod;
   month: ReportPeriod;
@@ -227,7 +237,15 @@ export interface Verification {
   verdict?: "pass" | "revise";
   revised?: boolean;
   reason?: string;
-  issues?: unknown[];
+}
+
+export interface ResearchStep {
+  label: string;
+  state: "ok" | "empty" | "warning" | "unchecked" | "conflict" | "error";
+  detail: string;
+  tool?: string;
+  ref?: string;
+  recheck?: boolean;
 }
 
 export interface ChatStreamStockData {
@@ -239,6 +257,8 @@ export interface ChatStreamStockData {
   indicators?: any;
   source?: string;
   evidence?: ReportEvidence;
+  research_steps?: ResearchStep[];
+  verification?: Verification;
   signal_update?: { old_rating?: string; new_rating?: string; reason?: string; ts?: number } | null;
 }
 
@@ -253,6 +273,24 @@ export interface RecentResearch {
   reports: (ResearchStock & { report_id: number; created_at: string })[];
 }
 
+interface ReportExcerpt {
+  at: string;
+  date?: string | null;
+  source?: string | null;
+  conclusion?: string | null;
+  risk?: string | null;
+}
+
+export interface ReportComparison {
+  previous_id: number;
+  previous: ReportExcerpt;
+  current: ReportExcerpt;
+  metrics: { label: string; before: number | null; after: number | null; delta: number | null }[];
+  new_risks: string[];
+  changes: string[];
+  note: string;
+}
+
 export interface SavedReport {
   id: number;
   thread_id: string;
@@ -260,6 +298,7 @@ export interface SavedReport {
   created_at: string;
   stock_data: ChatStreamStockData;
   verification?: Verification;
+  comparison?: ReportComparison | null;
 }
 
 export async function recordStockView(stock: ResearchStock) {
@@ -283,9 +322,11 @@ export async function getSavedReport(id: string, signal: AbortSignal): Promise<S
 export interface ChatStreamHandlers {
   onMeta?: (meta: { thread_id?: string; stock_code?: string; stock_name?: string; market?: string }) => void;
   onStatus?: (message: string) => void;
+  onResearchStep?: (step: ResearchStep) => void;
   onDelta?: (content: string) => void;
   onStockData?: (data: ChatStreamStockData | null) => void;
-  onDone?: (info: { message_id?: number; thread_id?: string; content?: string; verification?: Verification }) => void;
+  onDone?: (info: { message_id?: number; thread_id?: string; content?: string; verification?: Verification;
+    comparison?: ReportComparison | null }) => void;
   onError?: (message: string) => void;
 }
 
@@ -327,6 +368,7 @@ export async function sendChatMessageStream(
         if (msg.type === "done" || msg.type === "error") finished = true;
         if (msg.type === "meta") handlers.onMeta?.(msg);
         else if (msg.type === "status") handlers.onStatus?.(msg.message);
+        else if (msg.type === "research_step") handlers.onResearchStep?.(msg.step);
         else if (msg.type === "delta") handlers.onDelta?.(msg.content ?? "");
         else if (msg.type === "stock_data") handlers.onStockData?.(msg.stock_data);
         else if (msg.type === "done") handlers.onDone?.({
@@ -334,6 +376,7 @@ export async function sendChatMessageStream(
           thread_id: msg.thread_id,
           content: msg.content,
           verification: msg.verification,
+          comparison: msg.comparison,
         });
         else if (msg.type === "error") handlers.onError?.(msg.message);
       } catch {
@@ -439,7 +482,8 @@ export async function getConclusionDiff(code: string, market: string) {
 
 export async function getChatThreadMessages(threadId: string) {
   const resp = await apiAuth(`/chat/threads/${threadId}`);
-  if (!resp.ok) return [];
+  if (resp.status === 404) throw new Error("找不到这段对话，可能已被删除。");
+  if (!resp.ok) throw new Error("对话暂时无法加载，请稍后重试。");
   return resp.json();
 }
 
@@ -603,9 +647,9 @@ export async function getGlobalIndices() {
 
 // --- User Profile APIs ---
 
-export async function getUserProfile() {
-  const resp = await apiAuth(`/user/profile`);
-  if (!resp.ok) return { investment_style: 'medium_term', risk_preference: 'moderate', focus_industries: '', focus_stocks: '' };
+export async function getUserProfile(signal?: AbortSignal) {
+  const resp = await apiAuth("/user/profile", { signal });
+  if (!resp.ok) throw new Error("投资偏好加载失败");
   return resp.json();
 }
 
@@ -626,7 +670,7 @@ export async function updateUserProfile(data: {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
   });
-  if (!resp.ok) throw new Error('Update failed');
+  if (!resp.ok) throw new Error('投资偏好保存失败');
   return resp.json();
 }
 

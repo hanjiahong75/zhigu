@@ -17,6 +17,33 @@
 .stock-match span { flex: none; font-size: 13px; font-variant-numeric: tabular-nums; }
 .stock-match .stock-add { width: auto; padding: 12px; }
 .stock-match .stock-add span { color: var(--desk-accent, #1677ff); }
+.stock-added { padding-inline: 12px; color: var(--desk-accent, #1677ff); }
+.quick-stock {
+  width: min(570px, 92vw); max-height: 78dvh; margin: min(15dvh, 132px) auto auto; padding: 0;
+  background: var(--bg-secondary); color: var(--text-primary); border: 1px solid var(--border-color);
+  border-radius: 23px; box-shadow: 0 26px 90px #06133336; font: 14px/1.5 var(--desk-font);
+}
+.quick-stock::backdrop { background: #11182744; backdrop-filter: blur(6px); }
+.quick-stock .ant-input-affix-wrapper {
+  padding: 18px 56px 18px 20px; border: 0; background: transparent !important; box-shadow: none;
+  color: var(--text-primary); font-size: 18px;
+}
+.quick-stock input.ant-input { background: transparent !important; font-size: 17px; color: var(--text-primary); outline: none; }
+.quick-stock .ant-input-prefix { margin-right: 12px; color: var(--desk-accent); }
+.quick-stock .ant-input::placeholder { color: var(--text-muted); }
+.quick-stock .quick-close {
+  position: absolute; z-index: 2; right: 15px; top: 15px; width: 32px; height: 32px;
+  border-radius: 50%; background: var(--bg-sidebar); color: var(--text-secondary);
+}
+.quick-stock .stock-options { position: static; }
+.quick-stock .stock-popup { box-shadow: none; border: 0; border-top: 1px solid var(--border-color); border-radius: 0; padding: 8px; }
+.quick-stock h2 { font-size: 13px; color: var(--text-muted); margin: 4px 14px; font-weight: 500; }
+.quick-stock .quick-close:hover { background: var(--thread-hover-bg); }
+.quick-stock footer {
+  display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; padding: 12px 20px;
+  color: var(--text-muted); font-size: 12px; border-top: 1px solid var(--border-color);
+}
+.quick-stock button:focus-visible { outline-offset: -2px; }
 @media (max-height: 690px) {
   .research-entry .stock-options { top: auto; bottom: calc(100% + 8px); }
 }

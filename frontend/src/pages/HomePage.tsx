@@ -1,11 +1,12 @@
 import { Typography, Spin, Input } from "antd";
-import { SendOutlined, RobotOutlined, UserOutlined } from "@ant-design/icons";
+import { ArrowUpOutlined, StopOutlined, RobotOutlined, UserOutlined } from "@ant-design/icons";
 import { Button, Tag } from "antd";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import ThreadSidebar from "../components/ThreadSidebar";
 import ChatStockCard from "../components/ChatStockCard";
 import LiveMarketPanel from "../components/LiveMarketPanel";
 import MarkdownView from "../components/MarkdownView";
+import ResearchTrace from "../components/ResearchTrace";
 import { useChat } from "../api/ChatContext";
 import { useIsMobile } from "../hooks/useIsMobile";
 import ResearchEntry, { type SelectStock } from "../components/ResearchEntry";
@@ -14,7 +15,7 @@ const { Text } = Typography;
 
 export default function HomePage({ onSelect }: { onSelect: SelectStock }) {
   const {
-    messages, input, setInput, loading, streamStatus, handleSend, stopGeneration,
+    messages, input, setInput, loading, streamStatus, handleSend, stopGeneration, threadLoad, loadThread, newThread,
   } = useChat();
   const listRef = useRef<HTMLDivElement>(null);
   const followReply = useRef(true);
@@ -33,6 +34,13 @@ export default function HomePage({ onSelect }: { onSelect: SelectStock }) {
     setLiveOpen(false);
   }, [isMobile]);
 
+  if (threadLoad) return <section className="thread-recovery">
+    {threadLoad.error ? <>
+      <p role="alert">{threadLoad.error}</p>
+      <Button shape="round" type="primary" onClick={() => loadThread(threadLoad.id)}>重新加载对话</Button>
+      <Button shape="round" type="text" onClick={newThread}>新建对话</Button>
+    </> : <p role="status"><Spin size="small" /> 正在加载对话…</p>}
+  </section>;
   if (!isMobile && !messages.length && !loading) return <ResearchEntry onSelect={onSelect} />;
 
   const toggleThreads = () => {
@@ -91,7 +99,7 @@ export default function HomePage({ onSelect }: { onSelect: SelectStock }) {
             </div>
           </div>
           )}
-          {messages.map((msg) => !msg.content && msg.role === "assistant" ? null : (
+          {messages.map((msg, index) => !msg.content && !msg.stock_data?.research_steps?.length && msg.role === "assistant" ? null : (
             <div
               key={msg.clientId ?? msg.id}
               className={msg.role === "user" ? "chat-bubble-user" : "chat-bubble-assistant"}
@@ -128,7 +136,12 @@ export default function HomePage({ onSelect }: { onSelect: SelectStock }) {
                   display: msg.role === "assistant" ? "block" : "inline-block", maxWidth: "100%",
                 }}>
                   {msg.role === "assistant"
-                    ? <MarkdownView content={msg.content} variant="chat" />
+                    ? <>
+                      <ResearchTrace id={"trace-" + (msg.clientId ?? msg.id)} steps={msg.stock_data?.research_steps}
+                        active={loading && index === messages.length - 1} verification={msg.verification ?? msg.stock_data?.verification} />
+                      {msg.content && <MarkdownView content={msg.content} variant="chat"
+                        traceId={"trace-" + (msg.clientId ?? msg.id)} steps={msg.stock_data?.research_steps} />}
+                    </>
                     : <Text style={{ color: "var(--bubble-user-text)" }}>{msg.content}</Text>}
                 </div>
                 <div style={{
@@ -138,12 +151,11 @@ export default function HomePage({ onSelect }: { onSelect: SelectStock }) {
                   {fmtTime(msg.created_at)}
                   {msg.role === "assistant" && msg.verification?.checked && (
                     <Tag
-                      color={msg.verification.revised ? "gold" : "green"}
+                      color={msg.verification.verdict === "pass" ? "green" : "gold"}
                       style={{ margin: "0 0 0 6px", fontSize: 10, lineHeight: "15px", padding: "0 4px" }}
                     >
-                      {msg.verification.revised
-                        ? `已修正 ${(msg.verification.issues || []).length} 处`
-                        : "已通过反方验证"}
+                      {msg.verification.verdict === "pass" ? "已通过反方验证"
+                        : msg.verification.revised ? "AI 已修正回答" : "回答仍需复核"}
                     </Tag>
                   )}
                 </div>
@@ -174,18 +186,18 @@ export default function HomePage({ onSelect }: { onSelect: SelectStock }) {
           background: "var(--bg-secondary)", flexShrink: 0,
           display: "flex", gap: 8, alignItems: "center",
         }}>
-          <Input.Search
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onSearch={(v) => handleSend(v)}
-            placeholder="输入你的问题，如：茅台现在怎么样？"
-            enterButton={<SendOutlined />}
-            loading={loading}
-            size="large"
-          />
-          {streamStatus && (
-            <Button danger size="large" onClick={stopGeneration}>停止</Button>
-          )}
+          <div className="reply-field">
+            <Input.TextArea autoFocus={!isMobile && loading} autoSize={{ minRows: 1, maxRows: 5 }} value={input} onChange={e => setInput(e.target.value)}
+              variant="borderless" placeholder="继续提问…" aria-label="继续提问"
+              onKeyDown={e => {
+                if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) return;
+                e.preventDefault();
+                if (!loading) handleSend();
+              }} />
+            <Button shape="circle" aria-label={loading ? "停止生成" : "发送"} title={loading ? "停止生成" : "发送 · Enter"}
+              disabled={!loading && !input.trim()} icon={loading ? <StopOutlined /> : <ArrowUpOutlined />}
+              onClick={loading ? stopGeneration : () => handleSend()} />
+          </div>
         </div>
       </div>
 

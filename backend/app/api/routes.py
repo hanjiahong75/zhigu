@@ -27,6 +27,7 @@ from ..services.retrieval import build_context_prompt
 from ..services.memory import store_memory
 from ..services.summarizer import should_summarize, generate_summary
 from ..services.chat_service import generate_title, chat_agent, chat_agent_stream
+from ..services.report_history import owned_reports, previous_report, report_comparison, report_snapshot
 from ..services.auth_service import create_user, authenticate_user, update_profile as update_user_profile, change_password, get_user_by_id, create_access_token, decode_access_token
 from ..services.user_profile_service import get_or_create_profile, update_profile, build_profile_context
 from ..services.global_data import (
@@ -524,7 +525,7 @@ async def api_chat_stream(req: StreamRequest, db: Session = Depends(get_db),
         raise HTTPException(status_code=400, detail='Message cannot be empty')
 
     user_id = get_current_user(creds, db).id
-    if isinstance(req.report, (PortfolioReport, NewsReport, FundReport)) and req.thread_id:
+    if req.report and req.thread_id:
         raise HTTPException(status_code=400, detail="请新建独立对话进行解读")
     thread_id = req.thread_id
     if not thread_id:
@@ -537,12 +538,17 @@ async def api_chat_stream(req: StreamRequest, db: Session = Depends(get_db),
 
     # Load conversation history
     history = []
+    prior_evidence = None
     if thread_id:
         past = db.query(ChatMessage).filter(
             ChatMessage.thread_id == thread_id
-        ).order_by(ChatMessage.created_at.asc(), ChatMessage.id.asc()).all()
-        for m in past:
+        ).order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc()).limit(20).all()
+        for m in reversed(past):
             history.append({"role": m.role, "content": m.content})
+            if m.role == "assistant" and m.stock_data and '"evidence"' in m.stock_data:
+                snapshot = report_snapshot(m)
+                if snapshot:
+                    prior_evidence = snapshot["evidence"]
 
     # Save user message
     user_msg = ChatMessage(thread_id=thread_id, role="user", content=req.message)
@@ -551,6 +557,7 @@ async def api_chat_stream(req: StreamRequest, db: Session = Depends(get_db),
 
     async def gen():
         meta = {}
+        steps = []
         try:
             yield _sse({"type": "meta", "thread_id": thread_id})
             async for frame in chat_agent_stream(
@@ -559,6 +566,7 @@ async def api_chat_stream(req: StreamRequest, db: Session = Depends(get_db),
                 thread_id=thread_id,
                 db=db, user_id=user_id,
                 report=req.report.model_dump() if req.report else None,
+                prior_evidence=prior_evidence,
             ):
                 if frame.startswith(":__meta__"):
                     try:
@@ -579,6 +587,10 @@ async def api_chat_stream(req: StreamRequest, db: Session = Depends(get_db),
                     if chunk.get("status"):
                         yield _sse({"type": "status", "message": chunk["status"]})
                         continue
+                    if chunk.get("research_step"):
+                        steps.append(chunk["research_step"])
+                        yield _sse({"type": "research_step", "step": steps[-1]})
+                        continue
                     choices = chunk.get("choices") or []
                     if choices:
                         delta = choices[0].get("delta", {}) or {}
@@ -591,7 +603,9 @@ async def api_chat_stream(req: StreamRequest, db: Session = Depends(get_db),
             reply = meta.get("full_reply", "")
             if reply:
                 msg_type = meta.get("type", "general")
-                stock_data_json = ""
+                stock_payload = {}
+                verification = {k: v for k, v in (meta.get("verification") or {}).items()
+                                if k in ("checked", "verdict", "revised", "reason")}
                 if msg_type == "stock":
                     stock_payload = {
                         "stock_code": meta.get("stock_code", ""),
@@ -603,13 +617,13 @@ async def api_chat_stream(req: StreamRequest, db: Session = Depends(get_db),
                     }
                     if meta.get("evidence"):
                         stock_payload["evidence"] = meta["evidence"]
-                    if req.report and meta.get("verification"):
-                        stock_payload["verification"] = {
-                            k: v for k, v in meta["verification"].items()
-                            if k in ("checked", "verdict", "revised", "reason")
-                        }
-                    stock_data_json = json.dumps(stock_payload, ensure_ascii=False)
+                if steps or (not req.report and "[来源" in reply):
+                    stock_payload["research_steps"] = steps
+                if verification and stock_payload:
+                    stock_payload["verification"] = verification
+                if stock_payload:
                     yield _sse({"type": "stock_data", "stock_data": stock_payload})
+                if msg_type == "stock":
                     try:
                         register_watch(thread_id, meta.get("stock_code", ""),
                                        meta.get("market", "sz"), meta.get("stock_name", ""))
@@ -621,7 +635,7 @@ async def api_chat_stream(req: StreamRequest, db: Session = Depends(get_db),
                     content=reply,
                     stock_code=meta.get("stock_code", ""),
                     stock_name=meta.get("stock_name", ""),
-                    stock_data=stock_data_json,
+                    stock_data=json.dumps(stock_payload, ensure_ascii=False) if stock_payload else "",
                 )
                 db.add(assistant_msg)
                 if isinstance(req.report, ReportStock) and msg_type == "stock":
@@ -636,9 +650,11 @@ async def api_chat_stream(req: StreamRequest, db: Session = Depends(get_db),
                         db.commit()
                     except Exception:
                         db.rollback()
-                yield _sse({"type": "done", "message_id": assistant_msg.id,
-                            "thread_id": thread_id, "content": reply,
-                            "verification": meta.get("verification")})
+                done = {"type": "done", "message_id": assistant_msg.id, "thread_id": thread_id,
+                        "content": reply, "verification": verification or None}
+                if isinstance(req.report, ReportStock) and stock_payload.get("evidence"):
+                    done["comparison"] = report_comparison(db, user_id, assistant_msg, stock_payload)
+                yield _sse(done)
             else:
                 yield _sse({"type": "done", "thread_id": thread_id})
             yield "data: [DONE]\n\n"
@@ -722,8 +738,11 @@ def api_chat_thread_delete(thread_id: str, db: Session = Depends(get_db),
     db.query(ChatThreadWatch).filter_by(thread_id=thread_id).delete()
     # SQLite may reuse message IDs and does not always enforce ON DELETE SET NULL.
     ids = db.query(ChatMessage.id).filter(ChatMessage.thread_id == thread_id)
-    db.query(RecentResearch).filter(RecentResearch.report_id.in_(ids)).update(
-        {RecentResearch.report_id: None}, synchronize_session=False)
+    for recent in db.query(RecentResearch).filter(RecentResearch.user_id == current_user.id,
+                                                 RecentResearch.report_id.in_(ids)).all():
+        previous = previous_report(db, current_user.id, recent.code, recent.market, recent.report_id, thread_id)
+        recent.report_id = previous[0].id if previous else None
+    db.flush()
     db.query(ChatMessage).filter(ChatMessage.thread_id == thread_id).delete()
     db.query(ChatThread).filter_by(id=thread_id, user_id=current_user.id).delete()
     db.commit()
@@ -783,15 +802,14 @@ def api_research_recent(current_user: User = Depends(get_current_user), db: Sess
 @router.get('/research/reports/{report_id}')
 def api_research_report(report_id: int, current_user: User = Depends(get_current_user),
                         db: Session = Depends(get_db)):
-    msg = db.query(ChatMessage).join(RecentResearch, RecentResearch.report_id == ChatMessage.id).join(
-        ChatThread, ChatThread.id == ChatMessage.thread_id).filter(
-        ChatThread.user_id == current_user.id, RecentResearch.user_id == current_user.id, ChatMessage.id == report_id).first()
-    if not msg:
+    msg = owned_reports(db, current_user.id).filter(ChatMessage.id == report_id).first()
+    snapshot = report_snapshot(msg) if msg else None
+    if not snapshot:
         raise HTTPException(status_code=404, detail="未找到该报告")
-    snapshot = json.loads(msg.stock_data)
     verification = snapshot.pop("verification", None)
     return {"id": msg.id, "thread_id": msg.thread_id, "content": msg.content,
-            "created_at": iso_utc(msg.created_at), "stock_data": snapshot, "verification": verification}
+            "created_at": iso_utc(msg.created_at), "stock_data": snapshot, "verification": verification,
+            "comparison": report_comparison(db, current_user.id, msg, snapshot)}
 
 
 @router.get('/chat/threads/{thread_id}/watches')
@@ -995,27 +1013,22 @@ async def api_quotes_stream(codes: str = Query(''), interval: int = Query(0, ge=
     """
     from ..services.quote_poller import get_quote_poller
 
-    wanted = [c.strip() for c in codes.split(',') if c.strip()]
+    wanted = list(dict.fromkeys(c.strip() for c in codes.split(',') if c.strip()))
     if not wanted:
         raise HTTPException(status_code=400, detail="请指定订阅的行情代码")
     poller = get_quote_poller()
-    poller.register_codes(wanted)
-    sub_id, queue = poller.add_subscriber(interval)
 
     async def gen():
+        poller.register_codes(wanted)
+        sub_id, queue = poller.add_subscriber(interval)
         try:
             # Initial snapshot (may be empty until the first poll round fills cache)
             yield _sse(poller.snapshot(wanted))
-            wanted_set = set(wanted)
             while True:
                 try:
-                    msg = await asyncio.wait_for(queue.get(), timeout=15)
-                    quotes = msg.get("quotes", [])
-                    if wanted_set:
-                        quotes = [q for q in quotes if q["code"] in wanted_set
-                                  or f"{q['market']}:{q['code']}" in wanted_set]
-                    if quotes:
-                        yield _sse({"type": "quotes", "ts": msg.get("ts", 0), "quotes": quotes})
+                    batch = await asyncio.wait_for(queue.get(), timeout=15)
+                    quotes = [batch[key] for key in wanted if key in batch]
+                    yield _sse({"type": "quotes", "ts": int(time.time()), "quotes": quotes})
                 except asyncio.TimeoutError:
                     yield ": ping\n\n"
         finally:
@@ -1112,9 +1125,9 @@ def api_global_quote(code: str, market: str = "hk"):
 
 
 @router.get('/global/kline')
-def api_global_kline(code: str, market: str = "hk", days: int = 120):
+def api_global_kline(code: str, market: str = "hk", days: int = 120, klt: str = "101"):
     """Get global stock K-line data."""
-    kline = get_global_kline(code, market, days)
+    kline = get_global_kline(code, market, days, klt)
     return {"kline": kline}
 
 

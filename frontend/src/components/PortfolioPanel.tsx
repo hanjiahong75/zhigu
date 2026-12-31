@@ -15,6 +15,7 @@ import "./holdings.css";
 
 type Kind = PortfolioItem["asset_type"];
 const categories = Object.keys(kinds) as Kind[];
+const columns = ["市值 / 占比", "持仓成本 / 数量", "现价 / 单位成本", "持有盈亏 / 收益率", "今日盈亏"];
 const money = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const unitPrice = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 4 });
 const quoteTime = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
@@ -42,7 +43,7 @@ function Allocation({ data, hidden }: { data: Portfolio; hidden: boolean }) {
     <div className="holding-legend">
       <b>资产分布</b>
       {parts.map(p => <div key={p.type} className={p.type}>
-        <i />{kinds[p.type]}<strong>{hidden ? "•••" : p.percent.toFixed(1) + "%"}</strong>
+        <i />{kinds[p.type]}<small>{p.count} 项</small><strong>{hidden ? "•••" : p.percent.toFixed(1) + "%"}</strong>
       </div>)}
     </div>
   </div>;
@@ -129,6 +130,7 @@ export default function PortfolioPanel({ onOpenWatch }: { onOpenWatch?: () => vo
 
   const items = data.items;
   const rows = items.filter(item => filter === "all" || item.asset_type === filter);
+  const [total, cents] = number(data.total_value).split(".");
   const add = <Button type="primary" disabled={busy} icon={<PlusOutlined />} onClick={() => setEditor("add")}>添加持仓</Button>;
   const upload = <Button disabled={busy} icon={<CameraOutlined />} onClick={() => setEditor("import")}>截图导入</Button>;
   const mask = <Button type="text" shape="circle" size="small" aria-label={hidden ? "显示金额" : "隐藏金额"}
@@ -155,12 +157,13 @@ export default function PortfolioPanel({ onOpenWatch }: { onOpenWatch?: () => vo
           <div className="holding-caption">持仓总市值（元）{mask}
             <Button type="text" size="small" shape="circle" loading={busy} aria-label="刷新行情"
               title="刷新行情" icon={<ReloadOutlined />} onClick={load} /></div>
-          <strong className="holding-total">{number(data.total_value)}</strong>
+          <strong className="holding-total">{total}{cents && <small>.{cents}</small>}</strong>
           <dl>
             <div><dt>持有盈亏</dt><dd className={tone(data.total_profit)}>{number(data.total_profit, true)}</dd></div>
             <div><dt>持有收益率</dt><dd className={tone(data.total_profit_pct)}>{number(data.total_profit_pct, true, true)}</dd></div>
             <div><dt>今日盈亏 <Tooltip title={dailyTip}><InfoCircleOutlined tabIndex={0} aria-label={dailyTip} /></Tooltip></dt>
-              <dd className={tone(data.total_daily_return)}>{number(data.total_daily_return, true)}</dd></div>
+              {!hidden && noDaily > 0 ? <dd className="holding-pending">缺 {noDaily} 项数据</dd> :
+                <dd className={tone(data.total_daily_return)}>{number(data.total_daily_return, true)}</dd>}</div>
           </dl>
         </div>
         <Allocation data={data} hidden={hidden} />
@@ -186,23 +189,29 @@ export default function PortfolioPanel({ onOpenWatch }: { onOpenWatch?: () => vo
       {!rows.length ? <p className="holding-none">暂无{kinds[filter as Kind]}持仓</p>
         : <div className="holding-list">
           <div className="holding-row holding-head">
-            <span>名称 / 代码</span><span>市值 / 占比</span><span>持仓成本 / 数量</span>
-            <span>现价 / 单位成本</span><span>持有盈亏 / 收益率</span><span>今日盈亏</span>
+            <span>名称 / 代码</span>{columns.map(label => <span key={label}>{label}</span>)}<span>操作</span>
           </div>
           {rows.map(item => {
             const fund = item.asset_type === "fund";
+            const weight = !hidden && data.total_value ? item.value / data.total_value * 100 : null;
             const detail = item.stock_code ? (fund ? "查看基金净值" : "查看专业行情") : "未填写基金代码";
             return <div className={"holding-row holding-line " + item.asset_type} key={item.id}>
-              <button type="button" className="holding-asset" title={detail} disabled={!item.stock_code} onClick={() => open(item)}>
+              <button type="button" className="holding-asset" title={item.stock_name + " · " + detail} disabled={!item.stock_code} onClick={() => open(item)}>
                 <i>{fund ? "基" : item.asset_type === "etf" ? "ETF" : item.market === "sh" ? "沪" : "深"}</i>
                 <span><b>{item.stock_name}</b><small>{item.stock_code || "未填代码"}{!hidden && item.sector && " · " + item.sector}{item.stock_code && <RightOutlined />}</small></span>
               </button>
-              <span><b>{number(item.value)}</b><small>{number(data.total_value ? item.value / data.total_value * 100 : null, false, true)}</small></span>
-              <span><b>{number(item.cost_amount)}</b><small>{fund ? "按金额录入" : hidden ? "••••" : item.quantity.toLocaleString("zh-CN") + (item.asset_type === "stock" ? " 股" : " 份")}</small></span>
-              <span>{fund ? "—" : hidden ? "••••" : <><b>{unitPrice.format(item.current_price)}</b>
+              <span data-label={columns[0]}><b>{number(item.value)}</b>
+                <small className="holding-weight">
+                  {weight != null && <i aria-hidden="true"><i style={{ width: weight + "%" }} /></i>}
+                  {number(weight, false, true)}
+                </small>
+              </span>
+              <span data-label={columns[1]}><b>{number(item.cost_amount)}</b><small>{fund ? "按金额录入" : hidden ? "••••" : item.quantity.toLocaleString("zh-CN") + (item.asset_type === "stock" ? " 股" : " 份")}</small></span>
+              <span data-label={columns[2]}>{fund ? "—" : hidden ? "••••" : <><b>{unitPrice.format(item.current_price)}</b>
                 <small>{unitPrice.format(item.cost_price)}</small></>}</span>
-              <span className={tone(item.profit_loss)}><b>{number(item.profit_loss, true)}</b><small>{number(item.profit_pct, true, true)}</small></span>
-              <span><b className={tone(item.daily_return)}>{number(item.daily_return, true)}</b>
+              <span data-label={columns[3]} className={tone(item.profit_loss)}><b>{number(item.profit_loss, true)}</b><small>{number(item.profit_pct, true, true)}</small></span>
+              <span data-label={columns[4]}>{!hidden && item.daily_return == null ? <b className="holding-pending">暂无数据</b> :
+                <b className={tone(item.daily_return)}>{number(item.daily_return, true)}</b>}
                 <small title={item.source}>{item.as_of ? quoteTime.format(new Date(item.as_of)) : item.source}</small>
               </span>
               <div className="holding-tools">

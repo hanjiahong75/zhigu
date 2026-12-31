@@ -24,18 +24,33 @@ from ..config import (
 )
 from ..models.database import SessionLocal
 from ..models.stock import ChatThread, ChatThreadWatch, WatchlistItem
+from ..utils.time import as_utc
 from .signal_service import compute_signal
 from .stock_data import get_batch_quotes
 from .watch_service import build_advice, decide_action, store_conclusion
 
 
+_BEIJING = _dt.timezone(_dt.timedelta(hours=8))
+
+
 def is_trading_hours(now: Optional[_dt.datetime] = None) -> bool:
-    """A-share continuous sessions in local time: 09:30-11:30 and 13:00-15:00, Mon-Fri."""
-    d = now or _dt.datetime.now()
+    """A 股工作日交易时段。无时区的测试时间按北京时间理解。"""
+    d = now or _dt.datetime.now(_BEIJING)
+    if d.tzinfo is not None:
+        d = d.astimezone(_BEIJING)
     if d.weekday() >= 5:
         return False
     minutes = d.hour * 60 + d.minute
     return (570 <= minutes <= 690) or (780 <= minutes <= 900)
+
+
+def _fresh_quote(quote: dict) -> bool:
+    """自动提醒仅使用两分钟以内的报价，避免节假日或数据中断时使用旧价。"""
+    try:
+        timestamp = as_utc(_dt.datetime.fromisoformat(quote.get("as_of", "")))
+    except (TypeError, ValueError):
+        return False
+    return 0 <= time.time() - timestamp.timestamp() <= 120
 
 
 def _run_agent_sync(prompt: str, thread_id: str, user_id: int) -> dict:
@@ -187,14 +202,15 @@ class SignalMonitor:
                 sig = await asyncio.to_thread(compute_signal, code, market, None, code)
             except Exception:
                 sig = None
+            if not sig or sig.get("error"):
+                continue
             for user_id, name in owners.items():
-                data = sig if sig and not sig.get("error") else self._cache.get(user_id, {}).get(key)
-                if data:
-                    current.setdefault(user_id, {})[key] = {**data, "name": name}
+                current.setdefault(user_id, {})[key] = {**sig, "name": name}
+        recipients = self._cache.keys() | current.keys()
         self._cache = current
-        for user_id, signals in current.items():
+        for user_id in recipients:
             get_signal_hub().publish(user_id, {
-                "type": "signals", "ts": int(time.time()), "signals": list(signals.values()),
+                "type": "signals", "ts": int(time.time()), "signals": self.cached(user_id),
             })
         if current:
             await self._maybe_advise()
@@ -217,7 +233,9 @@ class SignalMonitor:
                 key = f"{row.market}:{row.code}"
                 sig = self._cache.get(user_id, {}).get(key)
                 quote = quotes.get(key)
-                if not sig or not quote:
+                if not is_trading_hours():
+                    break
+                if not sig or not quote or not _fresh_quote(quote):
                     continue
                 try:
                     event = await self._advise_one(db, row, user_id, sig, quote)

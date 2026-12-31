@@ -1,17 +1,15 @@
-import { Input, Button, Modal, Typography } from "antd";
+import { Input, Button, Modal, type InputRef } from "antd";
 import { useEffect, useRef } from "react";
 import {
-  PlusOutlined, PushpinOutlined, PushpinFilled,
-  EditOutlined, DeleteOutlined, MenuFoldOutlined, MenuUnfoldOutlined,
+  PlusOutlined, PushpinOutlined, PushpinFilled, HistoryOutlined,
+  EditOutlined, DeleteOutlined, CloseOutlined, EllipsisOutlined, MenuUnfoldOutlined,
 } from "@ant-design/icons";
 import { useNavigate } from "react-router-dom";
 import { useChat, type Thread } from "../api/ChatContext";
 import { useIsMobile } from "../hooks/useIsMobile";
 
-const { Text } = Typography;
-
 const menuItemStyle: React.CSSProperties = {
-  padding: "6px 12px", cursor: "pointer", fontSize: 12, display: "flex",
+  padding: "8px 12px", cursor: "pointer", fontSize: 14, display: "flex", width: "100%", border: 0,
   alignItems: "center", color: "var(--text-primary)",
 };
 
@@ -44,13 +42,48 @@ interface Props {
 export default function ThreadSidebar({ collapsed, onToggle }: Props) {
   const {
     threads, threadId, contextMenu, setContextMenu, renameModal, setRenameModal,
-    loadThread, newThread, setInput, loading, handleContextMenu, handlePin, handleRename,
+    loadThread, newThread, setInput, loading, handlePin, handleRename,
     confirmRename, handleDelete, contextMenuRef,
   } = useChat();
   const panelRef = useRef<HTMLDivElement | null>(null);
   const lidRef = useRef<SVGPathElement | null>(null);
   const navigate = useNavigate();
   const isMobile = useIsMobile();
+  const moreButton = useRef<HTMLElement | null>(null);
+  const renameInput = useRef<InputRef>(null);
+  useEffect(() => {
+    if (!renameModal.visible) return;
+    const frame = requestAnimationFrame(() => renameInput.current?.focus({ cursor: "all" }));
+    return () => cancelAnimationFrame(frame);
+  }, [renameModal.visible]);
+  const openMenu = (event: React.MouseEvent, id: string) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const pointer = event.type === "contextmenu";
+    if (!pointer && contextMenu.visible && contextMenu.threadId === id) {
+      setContextMenu({ ...contextMenu, visible: false });
+      return;
+    }
+    const button = event.currentTarget as HTMLElement;
+    moreButton.current = pointer ? button.querySelector("button[aria-expanded]") : button;
+    const rect = button.getBoundingClientRect();
+    setContextMenu({ visible: true, threadId: id,
+      x: Math.max(6, Math.min(window.innerWidth - 152, pointer ? event.clientX : rect.right - 144)),
+      y: Math.max(6, Math.min(window.innerHeight - 152, pointer ? event.clientY : rect.bottom + 4)) });
+  };
+  useEffect(() => {
+    if (!contextMenu.visible) return;
+    contextMenuRef.current?.querySelector("button")?.focus();
+    const dismiss = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || document.querySelector("dialog[open]")) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      setContextMenu({ ...contextMenu, visible: false });
+      moreButton.current?.focus();
+    };
+    window.addEventListener("keydown", dismiss, true);
+    return () => window.removeEventListener("keydown", dismiss, true);
+  }, [contextMenu, contextMenuRef, setContextMenu]);
 
   useEffect(() => {
     const pathEl = lidRef.current;
@@ -105,32 +138,23 @@ export default function ThreadSidebar({ collapsed, onToggle }: Props) {
   const renderThread = (t: Thread) => (
     <div
       key={t.id}
-      onClick={() => { if (loading) return; loadThread(t.id); navigate("/home"); if (!isMobile) onToggle(); }}
-      onContextMenu={(e) => handleContextMenu(e, t.id)}
+      onContextMenu={e => openMenu(e, t.id)}
       className="thread-item"
       style={{
         background: t.id === threadId ? "var(--thread-active-bg)" : "transparent",
-        borderLeft: t.id === threadId ? "3px solid #1677ff" : "3px solid transparent",
         border: "1px solid transparent",
         display: "flex", alignItems: "center", gap: 4,
       }}
     >
       {t.pinned && <PushpinFilled style={{ color: "var(--bubble-user-text)", fontSize: 10, flexShrink: 0 }} />}
-      <div style={{ flex: 1, minWidth: 0 }}>
-          <div style={{
-            fontSize: 12, fontWeight: t.id === threadId ? 600 : 400,
-            color: "var(--text-primary)",
-            overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
-          }}>
-            {t.title || "新对话"}
-          </div>
-          <div style={{
-            fontSize: 10, color: "var(--text-muted)", marginTop: 2,
-            overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
-          }}>
-            {t.last_message?.slice(0, 30)}
-          </div>
-        </div>
+      <button className="history-open" type="button" disabled={loading} aria-current={t.id === threadId || undefined}
+        onClick={() => { loadThread(t.id); navigate("/home"); if (!isMobile) onToggle(); }}>
+        <span>{t.title || "新对话"}</span>
+        <small>{t.last_message?.slice(0, 30)}</small>
+      </button>
+      <Button type="text" aria-label={"更多操作 · " + (t.title || "新对话")} icon={<EllipsisOutlined />}
+        aria-expanded={contextMenu.visible && contextMenu.threadId === t.id}
+        onClick={e => openMenu(e, t.id)} />
     </div>
   );
 
@@ -160,21 +184,13 @@ export default function ThreadSidebar({ collapsed, onToggle }: Props) {
         className="glass-panel thread-sidebar"
         style={panelStyle}>
         {/* Header */}
-        <div style={{
-          display: "flex", alignItems: "center", justifyContent: "space-between",
-          padding: "8px", borderBottom: "1px solid var(--border-color)",
-        }}>
-          <Text strong style={{ fontSize: 13, color: "var(--text-primary)" }}>对话记录</Text>
-          <Button
-            type="text"
-            size="small"
-            icon={<MenuFoldOutlined />}
-            onClick={onToggle}
-          />
-        </div>
+        <header className="history-head">
+          <h2><HistoryOutlined /> 对话记录</h2>
+          <Button type="text" title="收起历史" aria-label="收起历史" icon={<CloseOutlined />} onClick={onToggle} />
+        </header>
 
-        <div style={{ padding: "8px", borderBottom: "1px solid var(--border-color)" }}>
-          <Button type="primary" size="small" block icon={<PlusOutlined />} disabled={loading} onClick={() => {
+        <div className="history-new">
+          <Button type="primary" shape="round" block icon={<PlusOutlined />} disabled={loading} onClick={() => {
             newThread();
             setInput("");
             if (!isMobile) { navigate("/home"); onToggle(); }
@@ -186,6 +202,7 @@ export default function ThreadSidebar({ collapsed, onToggle }: Props) {
         {/* Thread list — hidden entirely when collapsed */}
         <div style={{ flex: 1, overflow: "auto", padding: "4px" }}>
           {pinnedThreads.map(renderThread)}
+          {!threads.length && <p style={{ textAlign: "center", color: "var(--text-muted)" }}>暂无对话记录</p>}
           {pinnedThreads.length > 0 && unpinnedThreads.length > 0 && (
             <div style={{
               borderTop: "1px solid var(--border-color)", margin: "4px 0",
@@ -200,7 +217,7 @@ export default function ThreadSidebar({ collapsed, onToggle }: Props) {
 
       {/* Context menu */}
       {contextMenu.visible && (
-        <div ref={contextMenuRef} style={{
+        <div ref={contextMenuRef} className="history-options" style={{
           position: "fixed", left: contextMenu.x, top: contextMenu.y,
           background: "var(--bg-secondary)", border: "1px solid var(--border-color)",
           borderRadius: 8, boxShadow: "0 4px 12px rgba(0,0,0,0.2)",
@@ -209,21 +226,21 @@ export default function ThreadSidebar({ collapsed, onToggle }: Props) {
           {(() => {
             const t = threads.find((th: Thread) => th.id === contextMenu.threadId);
             return (
-              <div onClick={handlePin} style={menuItemStyle}>
+              <button type="button" onClick={handlePin} style={menuItemStyle}>
                 {t?.pinned ? <PushpinFilled style={{ color: "var(--bubble-user-text)" }} /> : <PushpinOutlined />}
                 <span style={{ marginLeft: 8 }}>{t?.pinned ? "取消置顶" : "置顶"}</span>
-              </div>
+              </button>
             );
           })()}
-          <div onClick={handleRename} style={menuItemStyle}>
+          <button type="button" onClick={handleRename} style={menuItemStyle}>
             <EditOutlined />
             <span style={{ marginLeft: 8 }}>重命名</span>
-          </div>
+          </button>
           <div style={{ borderTop: "1px solid var(--border-color)", margin: "4px 0" }} />
-          <div onClick={handleDelete} style={{ ...menuItemStyle, color: "#ef4444" }}>
+          <button type="button" onClick={handleDelete} style={{ ...menuItemStyle, color: "#ef4444" }}>
             <DeleteOutlined />
             <span style={{ marginLeft: 8 }}>删除</span>
-          </div>
+          </button>
         </div>
       )}
 
@@ -231,12 +248,18 @@ export default function ThreadSidebar({ collapsed, onToggle }: Props) {
       <Modal
         title="重命名对话"
         open={renameModal.visible}
+        afterClose={() => moreButton.current?.focus()}
         onOk={confirmRename}
+        okButtonProps={{ disabled: !renameModal.title.trim() }}
         onCancel={() => setRenameModal({ visible: false, threadId: "", title: "" })}
         okText="确定"
         cancelText="取消"
       >
         <Input
+          ref={renameInput}
+          onPressEnter={e => {
+            if (!e.nativeEvent.isComposing && e.keyCode !== 229 && renameModal.title.trim()) confirmRename();
+          }}
           value={renameModal.title}
           onChange={(e) => setRenameModal({ ...renameModal, title: e.target.value })}
           placeholder="输入新名称"

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Alert, Button, Skeleton } from "antd";
 import { ArrowDownOutlined, ArrowUpOutlined, CheckOutlined, ClockCircleOutlined, LeftOutlined, StarOutlined } from "@ant-design/icons";
-import { PERIODS, recordStockView, sendChatMessageStream, type ChatStreamStockData, type Verification } from "../api/client";
+import { PERIODS, recordStockView, sendChatMessageStream, type ChatStreamStockData, type ReportComparison, type Verification } from "../api/client";
 import { useChat } from "../api/ChatContext";
 import { useTheme } from "../api/ThemeContext";
 import type { IndicatorsData, KlineItem, StockQuote } from "../types";
@@ -15,6 +15,7 @@ interface Props {
   name: string;
   market: string;
   quote: StockQuote | null;
+  quoteNotice?: string;
   indicators: IndicatorsData | null;
   kline: KlineItem[];
   period: string;
@@ -32,8 +33,20 @@ const quoteTime = new Intl.DateTimeFormat("zh-CN", {
   timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit",
 });
 
+function DayRange({ low, high, price }: StockQuote) {
+  const position = low != null && high != null && Number.isFinite(high) && low > 0 &&
+    low < high && price >= low && price <= high ? (price - low) / (high - low) * 100 : null;
+  return <div className="study-range">
+    <span>最低 <b>{number(low)}</b></span>
+    <div className="range-track" title={position != null ? "现价 " + number(price) : undefined} aria-hidden="true">
+      {position != null && <i style={{ width: position + "%" }} />}
+    </div>
+    <span>最高 <b>{number(high)}</b></span>
+  </div>;
+}
+
 export default function StockResearch({
-  code, name, market, quote, indicators, kline, period, busy, error, saved,
+  code, name, market, quote, quoteNotice, indicators, kline, period, busy, error, saved,
   onSave, onBack, onMore, onPeriod,
 }: Props) {
   const { isDark } = useTheme();
@@ -49,6 +62,7 @@ export default function StockResearch({
   const [snapshot, setSnapshot] = useState<ChatStreamStockData | null>(null);
   const [status, setStatus] = useState("");
   const [verification, setVerification] = useState<Verification>();
+  const [comparison, setComparison] = useState<ReportComparison | null>();
   const isFinance = topic === "财务摘要";
   const toggleReport = generating || (!!topic && !isFinance);
   const request = useRef<AbortController | null>(null);
@@ -78,6 +92,7 @@ export default function StockResearch({
     setTopic(finance ? "财务摘要" : "投研报告");
     setStatus("正在准备分析…");
     setVerification(undefined);
+    setComparison(undefined);
     setAnswer("");
     setFailure("");
     setConversation("");
@@ -92,6 +107,9 @@ export default function StockResearch({
         label + "（" + market.toUpperCase() + " " + code + "）" + prompt,
         "", {
           onStatus: setStatus,
+          onResearchStep: step => setSnapshot(prev => ({
+            ...prev, research_steps: [...(prev?.research_steps ?? []), step],
+          })),
           onDelta: chunk => {
             setStatus("正在撰写…");
             setAnswer(text => text + chunk);
@@ -104,6 +122,7 @@ export default function StockResearch({
             complete = true;
             setAnswer(info.content);
             setVerification(info.verification);
+            setComparison(info.comparison);
             setConversation(info.thread_id || "");
             loadThreads();
           },
@@ -160,17 +179,19 @@ export default function StockResearch({
               <ClockCircleOutlined /> {quote.source && quote.source + " · "}
               {quote.as_of && Number.isFinite(Date.parse(quote.as_of))
                 ? quoteTime.format(new Date(quote.as_of)) + " 北京时间" : "未提供报价时间"}
+              {quoteNotice && " · " + quoteNotice}
             </div>
           </>}
         </div>
-        {quote && <dl className="study-facts">
-          <div><dt>今开</dt><dd>{number(quote.open)}</dd></div>
-          <div><dt>最高</dt><dd>{number(quote.high)}</dd></div>
-          <div><dt>最低</dt><dd>{number(quote.low)}</dd></div>
-          <div><dt>昨收</dt><dd>{number(quote.pre_close)}</dd></div>
-          <div><dt>成交额</dt><dd>{quote.amount != null && quote.amount >= 1e8 ? number(quote.amount / 1e8) + " 亿" : number(quote.amount)}</dd></div>
-          <div><dt>换手率</dt><dd>{quote.turnover == null ? "—" : number(quote.turnover) + "%"}</dd></div>
-        </dl>}
+        {quote && <div className="study-facts">
+          <DayRange {...quote} />
+          <dl>
+            <div><dt>今开</dt><dd>{number(quote.open)}</dd></div>
+            <div><dt>昨收</dt><dd>{number(quote.pre_close)}</dd></div>
+            <div><dt>成交额</dt><dd>{quote.amount != null && quote.amount >= 1e8 ? number(quote.amount / 1e8) + " 亿" : number(quote.amount)}</dd></div>
+            <div><dt>换手率</dt><dd>{quote.turnover == null ? "—" : number(quote.turnover) + "%"}</dd></div>
+          </dl>
+        </div>}
       </div>
       {error && <Alert type="warning" message={error} showIcon />}
       {!quote && !error && <Skeleton active />}
@@ -197,8 +218,8 @@ export default function StockResearch({
         {tab === "新闻" && <StockInfo key="news" code={code} market={market} section="stock-news" />}
       </>}
       {expanded && <section ref={report} className="study-report" aria-label={"AI " + topic} aria-busy={generating}>
-        <ResearchReport title={topic} stock={label + " · " + market.toUpperCase() + " " + code}
-          answer={answer} snapshot={snapshot} verification={verification} failure={failure}
+        <ResearchReport title={topic} stock={label} symbol={market.toUpperCase() + " · " + code}
+          answer={answer} snapshot={snapshot} verification={verification} comparison={comparison} failure={failure}
           status={generating ? status : ""} onToggle={() => setExpanded(false)}
           onAction={() => generating ? request.current?.abort() : analyze(isFinance)}
           onFollow={conversation && !loading ? () => { loadThread(conversation); navigate("/home"); } : undefined} />

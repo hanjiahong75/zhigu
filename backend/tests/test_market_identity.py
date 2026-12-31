@@ -65,6 +65,30 @@ class SearchTests(unittest.TestCase):
 
 class QuoteTests(unittest.TestCase):
     @patch.object(stocks.requests, "get")
+    def test_foreign_quotes_and_bars_use_the_exchange_returned_by_the_feed(self, get):
+        from app.services import global_data
+
+        def feed(url, *, params, **kwargs):
+            if "secids" in params:
+                quotes = [{**quote(116, "港股样本", 15), "f12": "00700"},
+                          {**quote(106, "美股样本", 30), "f12": "DEMO"}]
+                return response({"diff": quotes})
+            market, code = params["secid"].split(".")
+            return response({"market": int(market), "code": code,
+                             "klines": ["2025-01-03,10,11,12,9,100,10000"]})
+
+        get.side_effect = feed
+        with patch.object(global_data, "_akshare_quote", return_value=None), \
+             patch.object(global_data, "_get_tv_analysis", return_value=None):
+            for market, code, price, secid in (("hk", "00700", 15, "116.00700"), ("us", "DEMO", 30, "106.DEMO")):
+                result = global_data.get_global_quote(code, market)
+                self.assertEqual((result["market"], result["price"]), (market, price))
+                bars = global_data.get_global_kline(code, market, 30, "102")
+                self.assertEqual(bars[-1]["close"], 11)
+                params = get.call_args.kwargs["params"]
+                self.assertEqual((params["secid"], params["klt"]), (secid, "102"))
+
+    @patch.object(stocks.requests, "get")
     def test_same_digits_different_market_in_batch(self, get):
         get.return_value = response({"diff": [quote(0, "平安银行", 10.1), quote(1, "上证指数", 3010.1)]})
         keys = ["sh:000001", "sz:000001", "1.000001", "000001"]
@@ -124,6 +148,15 @@ class QuoteTests(unittest.TestCase):
 
 
 class BarTests(unittest.TestCase):
+    @patch.object(stocks, "get_kline_data", return_value=[])
+    @patch("akshare.stock_hk_hist", return_value=None)
+    def test_foreign_fallback_preserves_period_or_returns_empty(self, history, _primary):
+        from app.services.global_data import get_global_kline
+
+        self.assertEqual(get_global_kline("00700", "hk", 30, "102"), [])
+        self.assertEqual(get_global_kline("00700", "hk", 30, "106"), [])
+        history.assert_called_once_with(symbol="00700", period="weekly", adjust="qfq")
+
     @patch.object(stocks, "_fetch_em_latest", return_value=[])
     @patch.object(stocks.requests, "get")
     def test_qualified_tencent_fallback_and_period(self, get, primary):
@@ -181,6 +214,35 @@ class BarTests(unittest.TestCase):
         bar = stocks.get_kline_data.__wrapped__("0.000001", "sh", 30, "1")[0]
         self.assertEqual(get.call_args.kwargs["params"]["secid"], "0.000001")
         self.assertEqual((bar["close"], bar["avg_price"]), (10, 9.5))
+
+    @patch.object(stocks.requests, "get")
+    def test_missing_minute_open_is_usable_for_price_line_only(self, get):
+        get.return_value = response({"trends": [
+            "2025-01-02 15:00,0,10,11,9,100,95000,9.5",
+            "2025-01-03 09:30,10,10,10,10,20,20000,10",
+        ]})
+        bars = stocks.get_kline_data.__wrapped__("600519", "sh", 500, "1")
+        self.assertEqual([b["date"] for b in bars], ["2025-01-03 09:30"])
+        line = stocks.get_intraday("600519", "2025-01-02", "1", "sh")
+        self.assertEqual([(p["price"], p["avg_price"]) for p in line], [(10, 9.5)])
+
+    @patch.object(stocks.requests, "get")
+    def test_nonpositive_adjusted_history_keeps_only_valid_recent_bars(self, get):
+        get.return_value = response({"klines": [
+            "2014-12-31,9,10,11,8,200,190000",
+            "2015-12-31,-3,-2,-1,-4,200,190000",
+            "2016-12-30,2,10,11,-1,200,190000",
+            "2017-12-29,10,11,12,9,200,190000",
+            "2018-12-28,11,12,13,10,200,190000",
+        ]})
+        for klt in ("104", "106"):
+            bars = stocks.get_kline_data.__wrapped__("600519", "sh", 500, klt)
+            self.assertEqual([b["date"] for b in bars], ["2017-12-29", "2018-12-28"])
+            self.assertEqual(get.call_args.kwargs["params"]["klt"], klt)
+        get.return_value = response({"klines": [
+            "2018-12-28,11,12,13,10,200,190000", "2019-12-31,11,15,13,10,200,190000",
+        ]})
+        self.assertEqual(stocks.get_kline_data.__wrapped__("600519", "sh", 500, "106"), [])
 
     @patch.object(stocks.requests, "get")
     def test_minute_fallback_uses_minutes_and_converts_shares_to_lots(self, get):

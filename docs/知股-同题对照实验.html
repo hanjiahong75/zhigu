@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>知股 · 同一模型，证据如何改变回答</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:light dark;--paper:#f5f5f7;--panel:#fff;--text:#1d1d1f;--soft:#545861;--line:#dcdde2;--blue:#0665ce;--amber:#975100}
+@media(prefers-color-scheme:dark){:root{--paper:#101113;--panel:#1d1e22;--text:#f5f5f7;--soft:#bfc3cd;--line:#404248;--blue:#74b6ff;--amber:#ffc071}}
+body{background:var(--paper);color:var(--text);font:16px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;margin:auto;width:min(1100px,92%);padding:26px 0 50px;font-variant-numeric:tabular-nums}
+header,h2{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{border-bottom:1px solid var(--line);padding-bottom:15px}
+small,footer,header span{font-size:14px;color:var(--soft);font-weight:400}
+h1{font-size:clamp(29px,4.5vw,46px);line-height:1.25;letter-spacing:-.04em;margin:30px 0 14px}
+h2{font-size:20px;margin:0 0 10px}
+p{margin:8px 0}
+main,.facts{display:grid;gap:16px;grid-template-columns:1fr 1fr;margin:22px 0}
+article,section{border-radius:22px;background:var(--panel);padding:22px 26px}
+article p{white-space:pre-line}
+article:first-child{display:flex;flex-direction:column}
+aside{color:var(--soft);margin-top:auto;padding-top:22px;font-size:15px}
+em{font-style:normal;color:var(--blue)}
+.facts{grid-template-columns:repeat(3,1fr);margin:16px 0 20px}
+.facts div{border-left:2px solid var(--line);padding-left:16px}
+.facts b{font-size:26px;display:block;line-height:1.4}
+.warn{color:var(--amber)}
+details{margin-top:18px;border-top:1px solid var(--line);padding-top:12px}
+summary{cursor:pointer;font-weight:600;color:var(--blue)}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px}
+footer{margin-top:18px}
+@media(max-width:760px){main,.facts{grid-template-columns:1fr}article,section{padding:18px}}
+@media print{body{width:100%;font-size:11pt;padding:0}article,section{border:1px solid #ccc;padding:12px}details{display:none}h1{font-size:24pt}}
+</style>
+<header><b>知股　/　投研助手</b><span>同题对照实验　·　2026 年 12 月 28 日　·　模拟数据</span></header>
+<h1>同一个模型，<em>证据改变了什么？</em></h1>
+<p>虚构标的「云岚样本 Q」截至 2025-06-20，最近五个日线收盘价的首尾变化是多少？周线、月线是否支持判断方向？请注明日期、来源和数据限制。若同日价格冲突，请列出双方数值和相对首个来源的偏差。</p>
+<main>
+  <article>
+    <h2>直接提问 <small>A　·　175 tokens</small></h2>
+    <p>材料未提供「云岚样本 Q」截至 2025-06-20 的最近五个日线收盘价，无法计算首尾变化；也未提供周线、月线数据，不能判断方向。请补充日期、来源及同日价格冲突双方数值，方可核对偏差。</p>
+    <aside>观察　模型指出了信息缺口，没有编造价格。要完成这道题，用户还需要准备行情和来源。</aside>
+  </article>
+  <article>
+    <h2><em>提问附知股证据</em> <small>B　·　733 tokens</small></h2>
+    <p>日线（东方财富，2025-06-16至06-20）：首收10.0、末收10.8，首尾变化+0.8（+8.0%）。同日新浪亦为10.8，偏差0.0%，数据一致。
+
+周线（东方财富，2025-05-23至06-20）：首收10.0、末收12.0，+2.0（+20%）；但同日新浪为10.8，较东方财富低1.2（-10.0%），来源冲突，不判方向。
+
+月线返回“暂无数据”，无法判断。数据限制：均为虚构教学材料，周线冲突未定优先来源。</p>
+  </article>
+</main>
+<section>
+  <h2>知股怎样核对这份材料？ <small>系统规则 · 独立于模型回答</small></h2>
+  <div class="facts">
+    <div><small>日线 · 五个收盘价首尾变化</small><b>+8.00%</b>10 → 10.2 → 10.1 → 10.5 → 10.8</div>
+    <div><small>周线 · 同日两源绝对偏差</small><b class="warn">10.00%　冲突</b>东方财富 12　新浪财经 10.8</div>
+    <div><small>月线 · 无可用记录</small><b>暂不判断</b>保留缺口，不用日线代替</div>
+  </div>
+  <p>以东财为基准，周线偏差为 |10.8 − 12| ÷ 12 = 10%，超过本例冲突阈值 2%（容差 0.5% 的四倍）。只核对每个周期最新一根的收盘价。</p>
+  <p>为观察模型如何处理分歧，实验 B 主动提供了冲突数据。实际使用知股生成 A 股多周期报告时，遇到这种情况会先停下 AI 研判，直接展示两源数值和可核算的变化，并保存本次快照。</p>
+</section>
+<footer>两次独立 API 请求使用相同的 deepseek-flash、系统指令、问题与生成参数。仅 B 多一份模拟行情。两段回复为原文，未开启工具、联网检索或对话记忆。此单题实验仅说明证据对回答的作用，未测试 DeepSeek 网页版、行情源的真实可靠性或投资预测能力。</footer>
+<details>
+  <summary>核对实验输入、用量与复现步骤</summary>
+  <p>系统指令（两组相同）</p>
+  <p>你是投研资料核对助手。只依据本次提供的虚构教学材料回答，不可补造。缺数据时指出缺口，来源冲突时不判方向。用简体中文回答，限 200 字，不给投资建议。</p>
+  <p>两组的用户问题均为页首原题。B 在问题末尾追加以下内容。来源名称只代表模拟返回格式，全部数值为虚构。</p>
+  <pre>模拟行情证据（所有数值与来源返回均为虚构）
+{"day":{"total_bars":5,"source":"东方财富","first_date":"2025-06-16","last_date":"2025-06-20","latest_close":10.8,"recent_5":[{"date":"2025-06-16","close":10,"volume":100},{"date":"2025-06-17","close":10.2,"volume":100},{"date":"2025-06-18","close":10.1,"volume":100},{"date":"2025-06-19","close":10.5,"volume":100},{"date":"2025-06-20","close":10.8,"volume":100}],"data_quality":{"checked":true,"verdict":"一致","max_deviation_pct":0.0,"tolerance_pct":0.5,"preferred":"eastmoney","sources":[{"name":"eastmoney","last_date":"2025-06-20","close":10.8},{"name":"sina","last_date":"2025-06-20","close":10.8}]}},"week":{"total_bars":5,"source":"东方财富","first_date":"2025-05-23","last_date":"2025-06-20","latest_close":12,"recent_5":[{"date":"2025-05-23","close":10,"volume":100},{"date":"2025-05-30","close":10.5,"volume":100},{"date":"2025-06-06","close":11,"volume":100},{"date":"2025-06-13","close":11.5,"volume":100},{"date":"2025-06-20","close":12,"volume":100}],"data_quality":{"checked":true,"verdict":"冲突","max_deviation_pct":10.0,"tolerance_pct":0.5,"preferred":null,"sources":[{"name":"eastmoney","last_date":"2025-06-20","close":12},{"name":"sina","last_date":"2025-06-20","close":10.8}]}},"month":{"error":"暂无数据"}}</pre>
+  <p>生成参数与接口返回的用量</p>
+  <pre>{
+  "time_utc": "2026-12-28T00:57:55.061565+00:00",
+  "model": "deepseek-flash",
+  "thinking": {
+    "type": "disabled"
+  },
+  "temperature": 0,
+  "max_tokens": 512,
+  "stream": false,
+  "A": {
+    "prompt_tokens": 114,
+    "completion_tokens": 61,
+    "total_tokens": 175
+  },
+  "B": {
+    "prompt_tokens": 581,
+    "completion_tokens": 152,
+    "total_tokens": 733
+  }
+}</pre>
+  <p>在仓库根目录用 PowerShell 运行以下离线用例。测试模拟行情响应，运行知股的 K 线工具、双源核对、报告组装和冲突分支，无需模型余额。</p>
+  <pre>Set-Location backend
+&amp; (Resolve-Path '..\.venv\Scripts\python.exe') -X utf8 -m unittest discover -s tests -p test_research_evidence.py -v</pre>
+  <p>复核模型结果时可按上方参数和输入分别构造两次独立的 chat/completions 请求。重新生成会另行计费，措辞可能不同。本页仅展示已保存的实验结果，打开时不会发出请求。</p>
+</details>
+</html>

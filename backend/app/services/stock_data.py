@@ -108,10 +108,26 @@ _GLOBAL_INDEX_SYMBOLS = {
 }
 
 
+@memo_ttl(3600)
+def _us_secid(ticker: str) -> str:
+    # 美股代码不带交易所，不能只靠首字母猜测市场。
+    matches = _em_quotes([f"{exchange}.{ticker}" for exchange in (105, 106, 107)])
+    if len(matches) != 1:
+        raise ValueError("无法唯一确认美股交易所")
+    return next(iter(matches))
+
+
 def _security(code: str, market: str) -> tuple[str, str]:
     """Resolve EastMoney secid and market together. 000001 exists on both exchanges."""
     if code in _GLOBAL_INDEX_SYMBOLS:
         return code, _GLOBAL_INDEX_SYMBOLS[code][0]
+    if market == "hk" and re.fullmatch(r"[0-9]{5}", code):
+        return "116." + code, market
+    if market == "us" and re.fullmatch(r"[A-Za-z][A-Za-z0-9.-]{0,14}", code):
+        try:
+            return _us_secid(code.upper()), market
+        except (requests.RequestsError, ValueError, TypeError, AttributeError):
+            return "", ""
     prefix, sep, number = code.rpartition(".")
     if len(number) != 6 or not number.isdigit():
         return "", ""
@@ -176,6 +192,8 @@ def _em_quotes(secids: list[str]) -> dict[str, dict]:
 
 def _sina_quote(secid: str, market: str, *, allow_pre_close: bool = False) -> Optional[dict]:
     domestic = market in ("sh", "sz")
+    if not domestic and secid not in _GLOBAL_INDEX_SYMBOLS:
+        return None
     symbol = market + secid[2:] if domestic else _GLOBAL_INDEX_SYMBOLS[secid][1]
     r = requests.get(f"https://hq.sinajs.cn/list={symbol}",
                      headers={"Referer": "https://finance.sina.com.cn"}, timeout=8)
@@ -257,11 +275,12 @@ def get_realtime_quote(code: str, market: str = "sz") -> Optional[dict]:
 
 def _bar(date, opened, close, high, low, volume, amount, source: str) -> dict:
     numbers = [_number(v) for v in (opened, close, high, low, volume)]
-    if None in numbers or numbers[1] <= 0:
+    opened, close, high, low, volume = numbers
+    if None in numbers or volume < 0 or not 0 < low <= min(opened, close) <= max(opened, close) <= high:
         raise ValueError("无效 K 线数据")
     return {
-        "date": str(date), "open": numbers[0], "close": numbers[1],
-        "high": numbers[2], "low": numbers[3], "volume": numbers[4],
+        "date": str(date), "open": opened, "close": close,
+        "high": high, "low": low, "volume": volume,
         "amount": _number(amount), "source": source,
     }
 
@@ -308,11 +327,7 @@ def _fetch_sina_kline(symbol: str, scale: str, limit: int) -> list[dict]:
         return []
 
 
-def _fetch_em_latest(code: str, market: str, klt: str, limit: int = 5) -> list[dict]:
-    """Direct EastMoney feed only, so the cross-source check never compares Sina to itself."""
-    secid, _ = _security(code, market)
-    if not secid:
-        return []
+def _em_rows(secid: str, klt: str, limit: int) -> list[str]:
     params = {"secid": secid, "fields1": "f1,f2,f3,f4,f5,f6",
               "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"}
     if klt == "1":
@@ -327,16 +342,34 @@ def _fetch_em_latest(code: str, market: str, klt: str, limit: int = 5) -> list[d
     data = r.json().get("data") or {}
     if "market" in data and "code" in data and f"{data['market']}.{data['code']}" != secid:
         return []
+    return (data.get("trends" if klt == "1" else "klines") or [])[-limit:]
+
+
+@memo_ttl(30)
+def _minute_rows(secid: str) -> list[list[str]]:
+    return [line.split(",") for line in _em_rows(secid, "1", 5000)]
+
+
+def _fetch_em_latest(code: str, market: str, klt: str, limit: int = 5) -> list[dict]:
+    """只取东财原始行情，跨源校验不能在这里回退到新浪。"""
+    secid, _ = _security(code, market)
+    if not secid:
+        return []
+    rows = (_minute_rows(secid)[-limit:] if klt == "1" else
+            [line.split(",") for line in _em_rows(secid, klt, limit)])
     bars = []
-    for line in (data.get("trends" if klt == "1" else "klines") or [])[-limit:]:
-        values = line.split(",")
+    # 早期前复权价格可能非正，历史分时也可能缺开盘价。只取最新连续有效区间。
+    for values in reversed(rows):
         if len(values) < 7:
-            continue
-        bar = _bar(*values[:7], "东方财富")
+            break
+        try:
+            bar = _bar(*values[:7], "东方财富")
+        except ValueError:
+            break
         if klt == "1" and len(values) >= 8:
             bar["avg_price"] = _number(values[7])
         bars.append(bar)
-    return bars
+    return bars[::-1]
 
 
 @memo_ttl(120)
@@ -365,21 +398,20 @@ def verify_kline_consistency(code: str, market: str = "sz", klt: str = "101") ->
     except Exception:
         secondary = []
 
+    sources = [{"name": name, "last_date": bars[-1]["date"], "close": bars[-1]["close"]}
+               for name, bars in (("eastmoney", primary), ("sina", secondary)) if bars]
     if not primary:
-        return {"checked": False, "verdict": "未校验", "reason": "主源(东财)不可用，无法交叉验证"}
+        return {"checked": False, "verdict": "未校验", "reason": "主源(东财)不可用，无法交叉验证",
+                "sources": sources}
     if not secondary:
         return {"checked": False, "verdict": "未校验", "reason": "次源(新浪)不可用",
-                "sources": [{"name": "eastmoney", "last_date": primary[-1]["date"],
-                             "close": primary[-1]["close"]}]}
+                "sources": sources}
 
     last_p = primary[-1]
     sec = secondary[-1]
     if sec["date"] != last_p["date"]:
         return {"checked": False, "verdict": "未校验", "reason": "两源最新交易日不一致",
-                "sources": [
-                    {"name": "eastmoney", "last_date": last_p["date"], "close": last_p["close"]},
-                    {"name": "sina", "last_date": secondary[-1]["date"], "close": secondary[-1]["close"]},
-                ]}
+                "sources": sources}
 
     base = last_p["close"] or 0
     dev = round(abs(sec["close"] - base) / base * 100, 3) if base else 0.0
@@ -394,11 +426,8 @@ def verify_kline_consistency(code: str, market: str = "sz", klt: str = "101") ->
         "verdict": verdict,
         "max_deviation_pct": dev,
         "tolerance_pct": KLINE_TOLERANCE_PCT,
-        "preferred": "eastmoney" if verdict != "冲突" else "majority",
-        "sources": [
-            {"name": "eastmoney", "last_date": last_p["date"], "close": last_p["close"]},
-            {"name": "sina", "last_date": sec["date"], "close": sec["close"]},
-        ],
+        "preferred": "eastmoney" if verdict != "冲突" else None,
+        "sources": sources,
     }
 
 
@@ -448,7 +477,25 @@ def get_intraday(code: str, date: str = "", klt: str = "5", market: str = "sz") 
     """Only return real intraday bars. A specific historical date must match exactly."""
     if klt not in ("1", "5", "15", "30", "60", "120"):
         return []
-    bars = get_kline_data(code, market, 5000, klt)
+    if klt == "1":
+        # 分时线只需要成交价和成交量，缺失开盘价的点仍可用于查看历史成交。
+        secid, _ = _security(code, market)
+        if not secid:
+            return []
+        try:
+            rows = _minute_rows(secid)
+        except (requests.RequestsError, ValueError, TypeError, AttributeError):
+            return []
+        bars = []
+        for row in rows:
+            if len(row) < 6:
+                continue
+            price, volume = _number(row[2]), _number(row[5])
+            if price is not None and price > 0 and volume is not None and volume >= 0:
+                bars.append({"date": row[0], "close": price, "volume": volume,
+                             "avg_price": _number(row[7]) if len(row) >= 8 else None, "source": "东方财富"})
+    else:
+        bars = get_kline_data(code, market, 5000, klt)
     if not bars:
         return []
     target = date or bars[-1]["date"][:10]

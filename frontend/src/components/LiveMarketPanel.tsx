@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { App, Tag, Tooltip, Button, Switch, Select, Input, Modal, Empty, Popconfirm } from "antd";
 import {
-  ReloadOutlined, RightOutlined, LeftOutlined, StockOutlined,
+  ReloadOutlined, CloseOutlined, LeftOutlined, StockOutlined,
   PlusOutlined, DeleteOutlined, EyeOutlined, HistoryOutlined, RobotOutlined,
 } from "@ant-design/icons";
 import {
@@ -139,7 +139,7 @@ export default function LiveMarketPanel({ expanded, onToggle, onUnread, onAsk }:
 
   const watchCodes = new Set(watches.map(quoteKey));
   const symbols = [...watches, ...items.filter(i => !watchCodes.has(quoteKey(i)))];
-  const liveQuotes = useQuoteStream(symbols, intervalSec, expanded && auto);
+  const { quotes: liveQuotes, notice } = useQuoteStream(symbols, intervalSec, expanded && auto);
   const { signals, advice: liveAdvice, status, clearAdvice } = useSignalStream(
     expanded ? symbols.map(quoteKey) : [...watchCodes], intervalSec, auto && (expanded || !!onUnread), threadId, deep,
   );
@@ -299,12 +299,14 @@ export default function LiveMarketPanel({ expanded, onToggle, onUnread, onAsk }:
         <div className="live-price">
           <strong>{(quote?.price ?? watch?.last_price)?.toFixed(2) ?? "—"}</strong>
           <span className={pct ? (pct > 0 ? "live-rise" : "live-fall") : ""}>
-            {pct == null ? "—" : (pct > 0 ? "+" : "") + pct.toFixed(2) + "%"}
+            {!quote && watch?.last_price != null ? "上次记录" :
+              pct == null ? "—" : (pct > 0 ? "+" : "") + pct.toFixed(2) + "%"}
           </span>
         </div>
       </div>
       <div className="live-signal">
         {score != null ? <>
+          {!signal && <span>上次研判</span>}
           <Tooltip title={latest === signal ? signal?.summary : undefined}>{ratingTag(rating || watch?.last_rating)}</Tooltip>
           <span>得分 {score.toFixed(2)}</span>
           {confidence != null && <span>置信度 {Math.round(confidence * 100)}%</span>}
@@ -387,7 +389,7 @@ export default function LiveMarketPanel({ expanded, onToggle, onUnread, onAsk }:
           <div>
             <Button type="text" icon={<ReloadOutlined />} onClick={() => setReload(v => v + 1)}
               title="重新拉取盯盘与自选" aria-label="重新拉取盯盘与自选" />
-            <Button type="text" icon={<RightOutlined />} onClick={onToggle} title="收起" aria-label="收起盯盘" />
+            <Button type="text" icon={<CloseOutlined />} onClick={onToggle} title="收起盯盘" aria-label="收起盯盘" />
           </div>
         </header>
         <div className="live-preferences">
@@ -405,7 +407,7 @@ export default function LiveMarketPanel({ expanded, onToggle, onUnread, onAsk }:
               onChange={v => { setDeep(v); localStorage.setItem(pref + "deep", v ? "on" : "off"); }} />
           </div>
           <small role="status">
-            {!auto ? "刷新已暂停" : streamLabel[status]} · {auto && deep ? "在线时可能消耗 AI 额度" : "深度研判会消耗 AI 额度"}
+            {!auto ? "刷新已暂停" : [notice, streamLabel[status]].filter(Boolean).join(" · ")} · {auto && deep ? "在线时可能消耗 AI 额度" : "深度研判会消耗 AI 额度"}
           </small>
         </div>
         <section>

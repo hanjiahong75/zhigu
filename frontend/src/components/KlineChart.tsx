@@ -180,6 +180,7 @@ export default function KlineChart({ data, stockName, stockCode, market, indicat
         timeVisible: isIntraday(klt),
         secondsVisible: false,
         fixLeftEdge: !!compact,
+        lockVisibleTimeRangeOnResize: !!compact,
         barSpacing: compact ? 12 : isIntraday(klt) ? 3 : undefined,
         rightOffset: compact ? 2 : 0,
       },

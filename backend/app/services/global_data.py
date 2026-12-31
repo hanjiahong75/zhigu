@@ -1,7 +1,7 @@
 """Global market data service: multi-market quote/kline/indicators.
 
 Data routing:
-- HK/US: akshare (spot + hist + search + financial)
+- HK/US: EastMoney quotes and bars, akshare fallback
 - JP/KR/EU: tradingview-ta (quote + 60+ indicators)
 - All markets: tradingview-ta (technical indicators, buy/sell signals)
 """
@@ -65,7 +65,7 @@ def _get_tv_analysis(code: str, market: str, interval: str = "1D") -> dict | Non
 def get_global_quote(code: str, market: str) -> dict | None:
     """Get real-time quote for any market.
 
-    HK/US: prefer akshare for richer data (turnover, amount, PE)
+    HK/US: use the same source as the watchlist and chart
     JP/KR/EU: tradingview-ta only
     """
     # Handle global index codes (100.XXX format)
@@ -129,8 +129,11 @@ def get_global_quote(code: str, market: str) -> dict | None:
         except Exception:
             pass
 
-    # Try akshare first for HK/US (richer data)
     if market in ("hk", "us"):
+        from .stock_data import get_realtime_quote
+        quote = get_realtime_quote(code, market)
+        if quote:
+            return quote
         try:
             quote = _akshare_quote(code, market)
             if quote:
@@ -265,16 +268,23 @@ def search_global_stocks(keyword: str, market: str = "hk") -> list[dict]:
 
 
 def get_global_kline(code: str, market: str, days: int = 120, klt: str = "101") -> list[dict]:
-    """Get historical K-line data using akshare (HK/US) or yfinance (JP/KR)."""
+    """按所选周期获取海外行情，缺失时不以日线冒充其他周期。"""
     import akshare as ak
 
     try:
-        if market == "hk":
-            period = "daily"
-            df = ak.stock_hk_hist(symbol=code, period=period, adjust="qfq")
-        elif market == "us":
-            period = "daily"
-            df = ak.stock_us_hist(symbol=code, period=period, adjust="qfq")
+        if market in ("hk", "us"):
+            from .stock_data import _security, get_kline_data
+            bars = get_kline_data(code, market, days, klt)
+            period = {"101": "daily", "102": "weekly", "103": "monthly"}.get(klt)
+            if bars or not period or days <= 0:
+                return bars
+            if market == "hk":
+                df = ak.stock_hk_hist(symbol=code, period=period, adjust="qfq")
+            else:
+                secid, _ = _security(code, market)
+                if not secid:
+                    return []
+                df = ak.stock_us_hist(symbol=secid, period=period, adjust="qfq")
         elif market in ("kr", "jp"):
             # Use EastMoney API for global indices, Yahoo for stocks
             from curl_cffi import requests
@@ -282,7 +292,7 @@ def get_global_kline(code: str, market: str, days: int = 120, klt: str = "101") 
             import time as _time
             # Simple in-memory cache to reduce API calls (keyed by code+days)
             _kline_cache = getattr(get_global_kline, "_cache", {})
-            cache_key = f"{em_code}:{days}"
+            cache_key = f"{em_code}:{days}:{klt}"
             cache_entry = _kline_cache.get(cache_key)
             if cache_entry and (_time.time() - cache_entry[0]) < 300:
                 return cache_entry[1]

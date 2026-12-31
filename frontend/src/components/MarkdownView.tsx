@@ -1,5 +1,6 @@
 import { memo } from "react";
-import type { Element, Root } from "hast";
+import type { Element, ElementContent, Root } from "hast";
+import type { ResearchStep } from "../api/client";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeSanitize from "rehype-sanitize";
@@ -9,10 +10,21 @@ interface Props {
   content: string;
   variant?: "chat" | "analysis";
   className?: string;
+  traceId?: string;
+  steps?: ResearchStep[];
 }
 
 const chatComponents: Components = {
   table: ({ node, ...props }) => <div className="chat-table"><table {...props} /></div>,
+  button: ({ node, ...props }) => <button {...props} onClick={event => {
+    const { name, value } = event.currentTarget;
+    const trace = document.getElementById(name);
+    if (!(trace instanceof HTMLDetailsElement)) return;
+    trace.open = true;
+    const item = trace.querySelectorAll("li")[Number(value)];
+    item?.focus({ preventScroll: true });
+    item?.scrollIntoView({ block: "center" });
+  }} />,
 };
 
 const toolNames = new Map(Object.entries({
@@ -25,27 +37,53 @@ const toolNames = new Map(Object.entries({
 }));
 
 // Translate citations only in rendered prose. Keep code, links and stored messages intact.
-function sourceLabels() {
+function sourceLabels({ steps, traceId }: Pick<Props, "steps" | "traceId">) {
+  const canLocate = traceId && steps && (!steps.length || steps.some(step => step.tool));
   return function visit(parent: Root | Element) {
-    for (const node of parent.children) {
+    for (let i = parent.children.length - 1; i >= 0; i--) {
+      const node = parent.children[i];
       if (node.type === "element" && !["a", "code", "pre"].includes(node.tagName)) visit(node);
       if (node.type !== "text" || !node.value.includes("来源")) continue;
-      node.value = node.value.replace(/\[来源\s*[:：]\s*([\w ,，、]+)\]/g, (original, names: string) => {
-        const tools = names.trim().split(/[ ,，、]+/);
-        if (!tools.some(name => toolNames.has(name))) return original;
-        return "〔来源：" + tools.map(name => toolNames.get(name) ?? name).join("、") + "〕";
-      });
+      const parts: ElementContent[] = [];
+      let offset = 0;
+      for (const match of node.value.matchAll(/\[来源\s*[:：]\s*([\w# ,，、]+)\]/g)) {
+        const tools = match[1].trim().split(/[ ,，、]+/);
+        if (!tools.some(token => toolNames.has(token.split("#")[0]) || token.includes("#"))) continue;
+        parts.push({ type: "text", value: node.value.slice(offset, match.index) });
+        for (const token of tools) {
+          const name = token.split("#")[0];
+          const title = toolNames.get(name) ?? name;
+          const hits = steps?.flatMap((step, i) => step.tool === name &&
+            (token === name || token === step.ref) ? [i] : []) ?? [];
+          if (!canLocate || hits.length !== 1) {
+            const reason = !canLocate ? "" : hits.length > 1 ? " · 多次查询，未指定记录"
+              : token.includes("#") ? " · 编号不匹配" : " · 本轮无调用记录";
+            parts.push({ type: "text", value: "〔来源：" + title + reason + "〕" });
+            continue;
+          }
+          const index = hits[0];
+          const step = steps![index];
+          const note = { ok: "", empty: " · 暂无数据", error: " · 失败", conflict: " · 冲突",
+            unchecked: " · 未校验", warning: " · 需留意" }[step.state];
+          parts.push({ type: "element", tagName: "button", properties: {
+            type: "button", className: ["trace-link"], name: traceId, value: String(index),
+            title: "第 " + (index + 1) + " 项 · " + step.detail,
+          }, children: [{ type: "text", value: "〔" + step.label + " · " + (index + 1) + note + "〕" }] });
+        }
+        offset = match.index + match[0].length;
+      }
+      if (offset) parent.children.splice(i, 1, ...parts, { type: "text", value: node.value.slice(offset) });
     }
   };
 }
 
-function MarkdownView({ content, variant = "chat", className }: Props) {
+function MarkdownView({ content, variant = "chat", className, steps, traceId }: Props) {
   const isAnalysis = variant === "analysis";
   return (
     <div className={isAnalysis ? className : ["chat-markdown", className].filter(Boolean).join(" ")}>
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
-        rehypePlugins={[rehypeSanitize, sourceLabels]}
+        rehypePlugins={[rehypeSanitize, [sourceLabels, { steps, traceId }]]}
         components={isAnalysis ? {
           h1: (p) => <h1 style={{ fontSize: 20, margin: "12px 0 6px" }} {...p} />,
           h2: (p) => <h2 style={{ fontSize: 18, margin: "20px 0 10px" }} {...p} />,

@@ -1,5 +1,6 @@
 """Exercise the live board with an isolated SQLite database and no network."""
 
+import datetime as dt
 import unittest
 from unittest.mock import patch
 
@@ -10,6 +11,7 @@ from sqlalchemy.pool import StaticPool
 from app.models.database import Base
 from app.models.stock import ChatMessage, ChatThread, ConclusionVersion, WatchlistItem
 from app.services import signal_monitor as live, watch_service as watches
+from app.utils.time import iso_utc
 
 
 class MonitorScopeTests(unittest.IsolatedAsyncioTestCase):
@@ -28,7 +30,8 @@ class MonitorScopeTests(unittest.IsolatedAsyncioTestCase):
             "code": c, "market": m, "rating": "强烈买入", "name": n, "score": 0.8,
         }))
         self.enterContext(patch.object(live, "get_batch_quotes", side_effect=lambda keys: {
-            key: {"price": 10 if key.startswith("sz:") else 20} for key in keys
+            key: {"price": 10 if key.startswith("sz:") else 20, "as_of": iso_utc(dt.datetime.now(dt.timezone.utc))}
+            for key in keys
         }))
         self.agent = self.enterContext(patch.object(live, "_run_agent_sync",
                                                     return_value={"reply": "深度结果"}))
@@ -42,6 +45,36 @@ class MonitorScopeTests(unittest.IsolatedAsyncioTestCase):
         for thread, name in (("a", "甲"), ("b", "乙"), ("legacy", "旧")):
             watches.register_watch(thread, "000001", "sz", name)
         watches.register_watch("a", "000001", "sh", "指数")
+
+    async def test_failed_recalculation_clears_scores_and_cannot_trigger_advice(self):
+        queue = self.hub.subscribe(1, deep=True)
+        with patch.object(live, "is_trading_hours", return_value=False):
+            await self.monitor._tick()
+        self.assertTrue(queue.get_nowait()["signals"])
+        with patch.object(live, "compute_signal", return_value={"error": "无行情"}):
+            await self.monitor._tick()
+        self.assertEqual(queue.get_nowait()["signals"], [])
+        self.assertFalse(self.monitor.cached(1))
+        self.assertFalse(watches.list_conclusions("000001", "sz", 1))
+        self.agent.assert_not_called()
+
+    async def test_only_current_quotes_can_trigger_automatic_advice(self):
+        self.hub.subscribe(1, deep=True)
+        old = iso_utc(dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=10))
+        for timestamp in (None, "未知", old):
+            with patch.object(live, "get_batch_quotes", side_effect=lambda keys: {
+                    k: {"price": 10, "as_of": timestamp} for k in keys}):
+                await self.monitor._tick()
+        self.agent.assert_not_called()
+        with self.db() as db:
+            self.assertEqual(db.query(ConclusionVersion).count(), 0)
+
+    async def test_repeated_ticks_do_not_duplicate_alerts_or_write_to_chat(self):
+        await self.monitor._tick()
+        await self.monitor._tick()
+        with self.db() as db:
+            self.assertEqual(db.query(ConclusionVersion).count(), 3)
+            self.assertEqual(db.query(ChatMessage).count(), 0)
 
     async def test_private_cache_and_delivery(self):
         a, b = self.hub.subscribe(1), self.hub.subscribe(2)

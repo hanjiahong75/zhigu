@@ -3,7 +3,7 @@ import { useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from "react-router-dom";
 import { ConfigProvider, theme, Layout, Typography, Badge, App as AntApp, Button, Dropdown, Popover, Segmented, Switch } from "antd";
-import { UserOutlined, SettingOutlined, BellOutlined, DownOutlined, LogoutOutlined } from "@ant-design/icons";
+import { UserOutlined, SettingOutlined, BellOutlined, DownOutlined, LogoutOutlined, PlusOutlined, SearchOutlined } from "@ant-design/icons";
 import zhCN from "antd/locale/zh_CN";
 import MarketBar from "./components/MarketBar";
 import ModuleNav from "./components/ModuleNav";
@@ -11,7 +11,7 @@ import ThreadSidebar from "./components/ThreadSidebar";
 import LiveMarketPanel from "./components/LiveMarketPanel";
 import BottomNav from "./components/BottomNav";
 import StockDetailModal from "./components/StockDetailModal";
-import StockSearch from "./components/StockSearch";
+import StockSearch, { QuickStockSearch } from "./components/StockSearch";
 import LoginPage from "./pages/LoginPage";
 import HomePage from "./pages/HomePage";
 import SavedReportPage from "./pages/SavedReportPage";
@@ -55,7 +55,7 @@ const SEARCH_PAGES: Record<string, string> = {
 function AppLayout() {
   const { user, logout } = useAuth();
   const { isDark } = useTheme();
-  const { setInput, searchRefresh } = useChat();
+  const { setInput, searchRefresh, contextMenu, setContextMenu } = useChat();
   const navigate = useNavigate();
   const location = useLocation();
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
@@ -66,14 +66,42 @@ function AppLayout() {
   const [detailStock, setDetailStock] = useState<{ code: string; name: string; market: string } | null>(null);
   const isMobile = useIsMobile();
   const [panel, setPanel] = useState<"history" | "live" | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const openSearch = () => setSearchOpen(true);
+  const historyPanel = useRef<HTMLDivElement>(null);
+  const livePanel = useRef<HTMLDivElement>(null);
   const [unread, setUnread] = useState(false);
   const closePanel = () => setPanel(null);
-  useEffect(() => { setPanel(null); }, [location.key, isMobile]);
+  useEffect(() => {
+    if (!isMobile && panel !== "history" && contextMenu.visible) {
+      setContextMenu({ ...contextMenu, visible: false });
+    }
+  }, [isMobile, panel, contextMenu, setContextMenu]);
+  useEffect(() => { setPanel(null); setSearchOpen(false); }, [location.key, isMobile]);
+  useEffect(() => {
+    if (isMobile) return;
+    const keys = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || document.querySelector('.ant-modal-wrap [role="dialog"]')?.getClientRects().length) return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k" && !e.altKey && !e.shiftKey) {
+        e.preventDefault();
+        openSearch();
+      }
+      if (e.key === "Escape" && !searchOpen && !alertOpen && !contextMenu.visible &&
+          !(e.target instanceof Element && e.target.closest('.ant-dropdown, .ant-popover, .ant-select-open'))) closePanel();
+    };
+    window.addEventListener("keydown", keys);
+    return () => window.removeEventListener("keydown", keys);
+  }, [isMobile, searchOpen, alertOpen, contextMenu]);
   useEffect(() => {
     if (!panel) return;
-    const escape = (e: KeyboardEvent) => { if (e.key === "Escape") setPanel(null); };
-    window.addEventListener("keydown", escape);
-    return () => window.removeEventListener("keydown", escape);
+    const trigger = document.activeElement;
+    const node = panel === "history" ? historyPanel.current : livePanel.current;
+    node?.focus({ preventScroll: true });
+    return () => {
+      if (trigger instanceof HTMLElement && (node?.contains(document.activeElement) || document.activeElement === document.body)) {
+        trigger.focus({ preventScroll: true });
+      }
+    };
   }, [panel]);
 
   const query = new URLSearchParams(location.search);
@@ -234,7 +262,8 @@ function AppLayout() {
           <div className="auth-blob auth-blob-3" />
         </div>}
         {/* Module navigation: left rail on desktop, bottom tab bar on phones */}
-        {!isMobile && <ModuleNav panel={panel} unread={unread}
+        {!isMobile && searchOpen && <QuickStockSearch onSelect={handleSearchSelect} onClose={() => setSearchOpen(false)} />}
+        {!isMobile && <ModuleNav panel={panel} unread={unread} onSearch={openSearch}
           onHistory={() => setPanel(panel === "history" ? null : "history")}
           onLive={() => { setUnread(false); setPanel(panel === "live" ? null : "live"); }}>
           <Popover content={alertContent} trigger="click" open={alertOpen} onOpenChange={setAlertOpen} placement="rightBottom">
@@ -254,7 +283,9 @@ function AppLayout() {
               position: "relative", zIndex: 100,
             }}>
               {!isMobile && <h1>{pageTitle}</h1>}
-              <StockSearch onSelect={handleSearchSelect} />
+              {isMobile ? <StockSearch key={location.pathname} onSelect={handleSearchSelect} /> :
+                location.pathname === "/watchlist" ? <Button shape="round" type="primary" icon={<PlusOutlined />} onClick={openSearch}>添加自选</Button> :
+                location.pathname === "/market" && <Button shape="round" icon={<SearchOutlined />} onClick={openSearch}>查找股票</Button>}
               {!isMobile && location.pathname === "/market" && <div className="desk-indices"><MarketBar /></div>}
             </div>
           )}
@@ -273,7 +304,7 @@ function AppLayout() {
               <Route path="/home/reports/:id" element={<SavedReportPage onSelect={handleSearchSelect} />} />
               <Route path="/news" element={<NewsPage />} />
               <Route path="/market" element={<MarketPage onSelectIndex={handleSelectIndex} />} />
-              <Route path="/watchlist" element={<WatchlistPage onSelectStock={handleSearchSelect} alertThreshold={alertThreshold} includeIndex={includeIndex} />} />
+              <Route path="/watchlist" element={<WatchlistPage onSearch={isMobile ? undefined : openSearch} onSelectStock={handleSearchSelect} alertThreshold={alertThreshold} includeIndex={includeIndex} />} />
               <Route path="/funds" element={<FundPage />} />
               <Route path="/holdings" element={<HoldingsPage
                 onOpenWatch={isMobile ? undefined : () => { setUnread(false); setPanel("live"); }} />} />
@@ -294,8 +325,9 @@ function AppLayout() {
         </div>
         {!isMobile && <>
           {panel && <button type="button" className="desk-scrim" aria-label="关闭面板" onClick={closePanel} />}
-          {panel === "history" && <div className="desk-panel"><ThreadSidebar collapsed={false} onToggle={closePanel} /></div>}
-          <div className="desk-panel" hidden={panel !== "live"}>
+          {panel === "history" && <div ref={historyPanel} className="desk-panel" role="region" aria-label="对话历史" tabIndex={-1}>
+            <ThreadSidebar collapsed={false} onToggle={closePanel} /></div>}
+          <div ref={livePanel} className="desk-panel" role="region" aria-label="智能盯盘" tabIndex={-1} hidden={panel !== "live"}>
             <LiveMarketPanel expanded={panel === "live"} onToggle={closePanel} onUnread={setUnread}
               onAsk={() => { closePanel(); navigate("/home"); }} />
           </div>

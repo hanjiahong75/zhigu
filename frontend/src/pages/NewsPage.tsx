@@ -13,12 +13,16 @@ type Channel = typeof channels[number]["value"];
 type Story = NewsItem & { symbols: NewsInterest[] };
 const batch = 4;
 const keyOf = (s: NewsInterest) => s.market + ":" + (s.code || s.name);
-const dateTime = new Intl.DateTimeFormat("zh-CN", {
+const dateOptions: Intl.DateTimeFormatOptions = {
   timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
-});
+};
+const dateTime = new Intl.DateTimeFormat("zh-CN", dateOptions);
+const fullDateTime = new Intl.DateTimeFormat("zh-CN", { ...dateOptions, year: "numeric" });
 
-function stamp(item: NewsItem) {
-  return item.published_at ? dateTime.format(new Date(item.published_at)) : "时间未知";
+function stamp(item: NewsItem, full = false) {
+  const time = Date.parse(item.published_at || "");
+  if (!Number.isFinite(time)) return "时间未知";
+  return full ? fullDateTime.format(time) + " 北京时间" : dateTime.format(time);
 }
 
 function combine(market: NewsItem[], interests: NewsInterest[], direct: Record<string, NewsItem[] | null>) {
@@ -45,11 +49,22 @@ function combine(market: NewsItem[], interests: NewsInterest[], direct: Record<s
   return [...stories.values()].sort((a, b) => (b.published_at || "").localeCompare(a.published_at || ""));
 }
 
-function Reader({ story, back, select }: { story: Story; back: () => void; select: () => void }) {
+function Reader({ story, open, back, select }: { story: Story; open: boolean; back: () => void; select: () => void }) {
   const { title, intro, source, url, symbols, published_at } = story;
-  return <article className="news-reader" aria-label="资讯详情" onFocusCapture={select}>
-    <button className="news-back" aria-label="返回列表" onClick={back}><ArrowLeftOutlined /> 返回列表</button>
-    <div className="news-byline"><strong>{source}</strong><span>{stamp(story)}</span></div>
+  const backButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (open) backButton.current?.focus({ preventScroll: true });
+  }, [open]);
+  return <article className="news-reader" aria-label="资讯详情" onFocusCapture={select} onKeyDown={e => {
+    if (e.key === "Escape" && backButton.current?.offsetWidth) {
+      e.stopPropagation();
+      back();
+    }
+  }}>
+    <button ref={backButton} className="news-back" aria-label="返回列表" onClick={back}><ArrowLeftOutlined /> 返回列表</button>
+    <div className="news-byline"><strong>{source}</strong><time>{stamp(story, true)}</time>
+      <a className="news-original" href={url} target="_blank" rel="noopener noreferrer"><LinkOutlined /> 阅读原文</a>
+    </div>
     <h2>{title}</h2>
     {symbols.length > 0 && <div className="news-links">
       {symbols.map(s => {
@@ -61,7 +76,6 @@ function Reader({ story, back, select }: { story: Story; back: () => void; selec
       })}
     </div>}
     <p className="news-abstract">{intro && intro !== title ? intro : "来源只提供了标题，请打开原文核实详情。"}</p>
-    <a className="news-original" href={url} target="_blank" rel="noopener noreferrer"><LinkOutlined /> 阅读原文</a>
     <BriefReview report={{ kind: "news", title, intro, source, published_at }} />
   </article>;
 }
@@ -83,6 +97,7 @@ export default function NewsPage() {
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState("");
   const list = useRef<HTMLDivElement>(null);
+  const lastRow = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -143,6 +158,12 @@ export default function NewsPage() {
   const busy = loading || matching || missing.length > 0;
   const personal = channel !== "market";
   const emptyGroup = personal && !members.length && !interestError;
+  const hasError = marketError || interestError || failures.length > 0;
+
+  function backToList() {
+    setSelected("");
+    requestAnimationFrame(() => lastRow.current?.focus({ preventScroll: true }));
+  }
 
   function resetSelection() {
     setSelected("");
@@ -168,7 +189,7 @@ export default function NewsPage() {
         {personal && !!members.length && <Select aria-label="筛选标的" className="news-select" value={filter}
           onChange={value => { setFilter(value); resetSelection(); }} showSearch optionFilterProp="label"
           options={[{ value: "", label: "全部标的" }, ...members.map(s => ({ value: keyOf(s), label: s.name + " " + s.code }))]} />}
-        <Input prefix={<SearchOutlined />} placeholder="搜索已加载资讯" allowClear value={query}
+        <Input prefix={<SearchOutlined />} aria-label="搜索已加载资讯" placeholder="搜索已加载资讯" allowClear value={query}
           onChange={e => { setQuery(e.target.value); resetSelection(); }} />
         <Tooltip title="刷新资讯"><Button type="text" shape="circle" aria-label="刷新资讯" disabled={busy}
           icon={<ReloadOutlined spin={busy} />} onClick={refresh} /></Tooltip>
@@ -176,7 +197,7 @@ export default function NewsPage() {
     </div>
     <div className={"news-workspace" + (selected && current ? " is-reading" : "")}>
       <div className="news-list" ref={list} aria-label="资讯列表">
-        {(marketError || interestError || failures.length > 0) && <div className="news-notice" role="alert">
+        {hasError && <div className="news-notice" role="alert">
           {marketError && (market.length ? "未能获取新快讯，保留已加载内容。" : "市场快讯加载失败。")}{interestError && "自选与持仓加载失败。"}
           {failures.length > 0 && failures.map(s => s.name).join("、") + "的个股资讯暂不可用。"}
           <Button type="link" size="small" onClick={refresh}>重试</Button>
@@ -187,7 +208,7 @@ export default function NewsPage() {
             (targets.length ? "，其他品种按名称匹配快讯" : "按标的名称匹配市场快讯")}
         </div>}
         {visible.map(item => <button type="button" className="news-row" key={item.url}
-          aria-current={item === current} onClick={() => setSelected(item.url)}>
+          aria-current={item === current} onClick={e => { lastRow.current = e.currentTarget; setSelected(item.url); }}>
           <div className="news-meta"><time>{stamp(item)}</time><span>{item.source}</span>
             {item.symbols.some(s => s.holding) && <b>持仓</b>}
             {item.symbols.some(s => s.watchlist) && <b>自选</b>}
@@ -195,19 +216,20 @@ export default function NewsPage() {
           <strong>{item.title}</strong>
         </button>)}
         {!visible.length && (busy ? <Skeleton active paragraph={{ rows: 6 }} /> :
-          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={emptyGroup
-            ? (channel === "holding" ? "暂未录入持仓" : "暂未添加自选") : "当前列表没有匹配的资讯"}>
-            {emptyGroup && <Link to={channel === "holding" ? "/holdings" : "/watchlist"}>
+          (!hasError || emptyGroup || keyword || filter) && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={emptyGroup
+            ? (channel === "holding" ? "暂未录入持仓" : "暂未添加自选") : keyword || filter ? "没有匹配的资讯" : "当前频道暂无资讯"}>
+            {emptyGroup ? <Link to={channel === "holding" ? "/holdings" : "/watchlist"}>
               {channel === "holding" ? "前往持仓" : "前往自选"}
-            </Link>}
+            </Link> : (keyword || filter) && <Button shape="round" onClick={() => {
+              setQuery(""); setFilter(""); resetSelection();
+            }}>清除筛选</Button>}
           </Empty>)}
         {!emptyGroup && <div className="news-more">
           {targets.length > limit && <Button type="link" disabled={busy} onClick={() => setLimit(n => n + batch)}>检索更多个股</Button>}
           {hasMore && !marketError && <Button type="link" disabled={busy} onClick={() => setPage(n => n + 1)}>加载更多快讯</Button>}
         </div>}
       </div>
-      {current ? <Reader key={current.url} story={current} back={resetSelection} select={() => setSelected(current.url)} />
-        : <div className="news-placeholder">{busy ? "正在整理资讯…" : "选择资讯，查看摘要和 AI 解读"}</div>}
+      {current && <Reader key={current.url} story={current} open={!!selected} back={backToList} select={() => setSelected(current.url)} />}
     </div>
   </section>;
 }

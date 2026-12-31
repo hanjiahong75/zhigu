@@ -34,12 +34,10 @@ export default function SavedReportPage({ onSelect }: { onSelect: SelectStock })
       </header>
       {error ? <Alert type="warning" showIcon message={error} /> : !report ? <Skeleton active /> :
         <section className="study-report" aria-label="已保存的投研报告">
-          <time dateTime={report.created_at}>生成于 {new Date(report.created_at).toLocaleString("zh-CN", {
-            timeZone: "Asia/Shanghai", hour12: false,
-          })} 北京时间</time>
-          <ResearchReport title="投研报告" stock={[name, market?.toUpperCase(), code].filter(Boolean).join(" · ")}
+          <ResearchReport title="投研报告" stock={name || code || "个股研究"} createdAt={report.created_at}
+            symbol={[market?.toUpperCase(), name && code].filter(Boolean).join(" · ")}
             answer={report.content} status="" failure="" snapshot={report.stock_data}
-            verification={report.verification}
+            verification={report.verification} comparison={report.comparison}
             onFollow={!loading ? () => { loadThread(report.thread_id); navigate("/home"); } : undefined} />
         </section>}
     </article>
